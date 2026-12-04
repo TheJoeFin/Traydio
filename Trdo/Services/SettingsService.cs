@@ -772,7 +772,7 @@ public static class SettingsService
     /// </summary>
     public static bool IsSongChangePopupEnabled
     {
-        get => GetBoolSetting(IsSongChangePopupEnabledKey, defaultValue: false);
+        get => GetBoolSetting(IsSongChangePopupEnabledKey, defaultValue: true);
         set => SetBoolSetting(IsSongChangePopupEnabledKey, value);
     }
 
@@ -977,7 +977,7 @@ public static class SettingsService
     /// </summary>
     public static bool IsRadioStaticEnabled
     {
-        get => GetBoolSetting(IsRadioStaticEnabledKey, defaultValue: false);
+        get => GetBoolSetting(IsRadioStaticEnabledKey, defaultValue: true);
         set => SetBoolSetting(IsRadioStaticEnabledKey, value);
     }
 
