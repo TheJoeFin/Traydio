@@ -1,5 +1,6 @@
 using System;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Trdo.Services.Metadata;
 
@@ -44,6 +45,17 @@ public static class IcyTextDecoder
                 : Encoding.Latin1.GetString(bytes);
         }
     }
+
+    private static readonly Regex UnicodeEscape = new(@"\\u([0-9A-Fa-f]{4})", RegexOptions.Compiled);
+
+    /// <summary>
+    /// Some stations send JSON-style escapes as literal text (e.g. "You're My Heart").
+    /// Converts each \uXXXX sequence to its character; surrogate pairs recombine naturally.
+    /// </summary>
+    public static string UnescapeUnicode(string text) =>
+        text.Contains("\\u", StringComparison.Ordinal)
+            ? UnicodeEscape.Replace(text, m => ((char)Convert.ToInt32(m.Groups[1].Value, 16)).ToString())
+            : text;
 
     /// <summary>
     /// Cyrillic text in Windows-1251 is made of words whose letters are almost all high bytes

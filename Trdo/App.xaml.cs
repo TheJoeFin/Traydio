@@ -101,6 +101,15 @@ public partial class App : Application
         SongChangeAnnouncementPolicy.Localize = LocalizationService.GetString;
         SettingsService.MigrateTrayClickActions();
         InitializeComponent();
+
+        // A tray app: closing the last open window must not quit. The default
+        // (OnLastWindowClose) posts WM_QUIT when the only XAML window closes - the first-run
+        // tutorial, or a mini player opened from the tray before the flyout ever was - and the
+        // app then vanished, or crashed when a window shown in the same breath (the flyout,
+        // mid slide-in) was moved by its animation timer during WinUI's shutdown drain.
+        // ShutdownAndExit() is the only way out.
+        DispatcherShutdownMode = DispatcherShutdownMode.OnExplicitShutdown;
+
         _playerVm.PropertyChanged += PlayerVmOnPropertyChanged;
 
         // Initialize PlaylistHistoryService early so it captures metadata from the start
