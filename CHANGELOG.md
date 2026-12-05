@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Volume is now remembered per station, so each station keeps its own level and restores it when selected (#16)
 
 ### Added
+- Casting to DLNA / UPnP renderers (smart TVs, AV receivers, network speakers) alongside Chromecast and Sonos. They appear in the same cast picker, are remembered per network like the others, and the speaker volume slider shows for renderers that expose one. Sonos players are not listed twice. Right-click a DLNA device in the cast list to choose how the stream reaches it: **Automatic** (the default; tries the options below and remembers what works for that device), **Direct** (the device fetches the station itself), **Relay** (this PC fetches the station and passes it on over plain HTTP, which fixes HTTPS stations, redirects and playlists, and keeps the song titles) or **Convert to MP3** (this PC re-encodes the station with LibVLC, which also handles HLS and formats a device can't play)
 - Import and export window: drag playlist files (M3U, M3U8 or PLS) onto it or choose them, then tick which stations to bring in — ones you already have start unticked. Exporting lets you pick the stations and the format. The empty station list offers the import too (#159, #162)
 - The flyout remembers the size you drag it to, and the mini player remembers its size and where you left it
 - "Move to top" and "Move to bottom" in a station's right-click menu, to move it within its folder or the main list without a long drag (#94)

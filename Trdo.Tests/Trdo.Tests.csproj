@@ -34,6 +34,9 @@
     <Compile Include="..\Trdo\Services\Playback\CastHistoryStore.cs" Link="Playback\CastHistoryStore.cs" />
     <Compile Include="..\Trdo\Services\Playback\NetworkContextPolicy.cs" Link="Playback\NetworkContextPolicy.cs" />
     <Compile Include="..\Trdo\Services\Playback\SonosPolicy.cs" Link="Playback\SonosPolicy.cs" />
+    <Compile Include="..\Trdo\Services\Playback\DlnaPolicy.cs" Link="Playback\DlnaPolicy.cs" />
+    <Compile Include="..\Trdo\Services\Playback\DlnaStreamModePolicy.cs" Link="Playback\DlnaStreamModePolicy.cs" />
+    <Compile Include="..\Trdo\Services\Playback\IcyMetadataStrippingStream.cs" Link="Playback\IcyMetadataStrippingStream.cs" />
     <Compile Include="..\Trdo\Services\Playback\SonosGroupingPolicy.cs" Link="Playback\SonosGroupingPolicy.cs" />
     <Compile Include="..\Trdo\Services\Playback\SonosGroupNames.cs" Link="Playback\SonosGroupNames.cs" />
     <Compile Include="..\Trdo\Services\SongChangeAnnouncementPolicy.cs" Link="Services\SongChangeAnnouncementPolicy.cs" />

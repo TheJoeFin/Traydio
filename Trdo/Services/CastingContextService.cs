@@ -107,9 +107,9 @@ public sealed class CastingContextService
         if (!IsContextCurrent || NetworkKey is not { } key)
             return null;
 
-        if (device.Sonos is { } sonos)
+        if (device.UpnpTarget is { } upnp)
         {
-            if (!_network.Addresses.Contains(LocalMediaHttpServer.LocalAddressFor(sonos.Address)))
+            if (!_network.Addresses.Contains(LocalMediaHttpServer.LocalAddressFor(upnp.Address)))
                 return null;
         }
         else if (_network.HasOtherLan)

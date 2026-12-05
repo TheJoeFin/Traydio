@@ -31,8 +31,8 @@ namespace Trdo.Services.Playback;
 public sealed class SonosDiscovery : IDisposable
 {
     private const string Component = "SonosDiscovery";
-    private const int SsdpPort = 1900;
-    private static readonly IPAddress SsdpMulticastAddress = IPAddress.Parse("239.255.255.250");
+    internal const int SsdpPort = 1900;
+    internal static readonly IPAddress SsdpMulticastAddress = IPAddress.Parse("239.255.255.250");
     private static readonly TimeSpan ListenWindow = TimeSpan.FromSeconds(2.5);
     private static readonly TimeSpan RoundInterval = TimeSpan.FromSeconds(5);
 
@@ -118,10 +118,21 @@ public sealed class SonosDiscovery : IDisposable
     }
 
     /// <summary>One M-SEARCH on every interface, then a short listen for replies. Returns the distinct device-description URLs that answered.</summary>
-    private static async Task<List<string>> SearchAsync(CancellationToken cancellationToken)
+    private static Task<List<string>> SearchAsync(CancellationToken cancellationToken) =>
+        SearchAsync(
+            SonosPolicy.BuildSearchRequest(SsdpMulticastAddress.ToString(), SsdpPort, 2),
+            SonosPolicy.ParseSearchResponseLocation,
+            cancellationToken);
+
+    /// <summary>
+    /// The SSDP round both discoveries share: sends <paramref name="searchRequest"/> from every
+    /// interface, listens briefly, and keeps what <paramref name="parseLocation"/> accepts from each reply.
+    /// </summary>
+    internal static async Task<List<string>> SearchAsync(
+        string searchRequest, Func<string, string?> parseLocation, CancellationToken cancellationToken)
     {
         List<UdpClient> sockets = [];
-        byte[] request = Encoding.ASCII.GetBytes(SonosPolicy.BuildSearchRequest(SsdpMulticastAddress.ToString(), SsdpPort, 2));
+        byte[] request = Encoding.ASCII.GetBytes(searchRequest);
         IPEndPoint destination = new(SsdpMulticastAddress, SsdpPort);
 
         foreach (IPAddress local in LocalIPv4Addresses())
@@ -163,7 +174,7 @@ public sealed class SonosDiscovery : IDisposable
                     try
                     {
                         UdpReceiveResult result = await socket.ReceiveAsync(window.Token).ConfigureAwait(false);
-                        string? location = SonosPolicy.ParseSearchResponseLocation(Encoding.UTF8.GetString(result.Buffer));
+                        string? location = parseLocation(Encoding.UTF8.GetString(result.Buffer));
                         if (location is not null)
                         {
                             lock (gate)
@@ -334,7 +345,7 @@ public sealed class SonosDiscovery : IDisposable
         }
     }
 
-    private static List<IPAddress> LocalIPv4Addresses()
+    internal static List<IPAddress> LocalIPv4Addresses()
     {
         List<IPAddress> result = [];
         try

@@ -8,6 +8,9 @@ public enum CastProtocol
 {
     Renderer,
     Sonos,
+
+    // Appended, never inserted: the history file stores these as numbers.
+    Dlna,
 }
 
 public sealed record CastHistoryDevice
@@ -19,6 +22,9 @@ public sealed record CastHistoryDevice
     public string? Uuid { get; init; }
     public string? Address { get; init; }
     public int Port { get; init; }
+
+    /// <summary>A DLNA renderer's device-description URL, which is how a remembered one is found again. Null otherwise.</summary>
+    public string? Location { get; init; }
     public DateTimeOffset LastUsedUtc { get; init; }
 
     /// <summary>

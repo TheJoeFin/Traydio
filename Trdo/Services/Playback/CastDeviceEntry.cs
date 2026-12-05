@@ -26,7 +26,7 @@ public sealed partial class CastDeviceEntry : INotifyPropertyChanged
 
     /// <summary>The initial availability check is still running, so "not available" isn't final yet.</summary>
     public bool IsChecking => _isChecking && !_row.IsAvailable;
-    public string Glyph => Device.Protocol == CastProtocol.Sonos ? "\uE7F5" : "\uE7F4";
+    public string Glyph => Device.Protocol == CastProtocol.Sonos ? "\uE7F5" : "\uE7F4"; // speaker : screen (Chromecast, DLNA)
     public string Details
     {
         get

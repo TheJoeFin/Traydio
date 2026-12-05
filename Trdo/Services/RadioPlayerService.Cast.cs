@@ -49,8 +49,8 @@ public sealed partial class RadioPlayerService
         if (device is null)
             return false;
 
-        if (device.Sonos is { } sonos)
-            return _sonosDevice is { } current && sonos.SameTargetAs(current);
+        if (device.UpnpTarget is { } upnp)
+            return _sonosDevice is { } current && upnp.SameTargetAs(current);
 
         return device.Item is { } item && _castRenderer is { } renderer &&
                item.NativeReference != IntPtr.Zero && item.NativeReference == renderer.NativeReference;

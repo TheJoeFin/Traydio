@@ -1440,6 +1440,21 @@
   <data name="CastPage_GroupSpeakers" xml:space="preserve">
     <value>Group speakers…</value>
   </data>
+  <data name="CastPage_StreamMode_Header" xml:space="preserve">
+    <value>How the stream reaches this device</value>
+  </data>
+  <data name="CastPage_StreamMode_Auto" xml:space="preserve">
+    <value>Automatic (recommended)</value>
+  </data>
+  <data name="CastPage_StreamMode_Direct" xml:space="preserve">
+    <value>Direct - the device fetches the station</value>
+  </data>
+  <data name="CastPage_StreamMode_Relay" xml:space="preserve">
+    <value>Relay through this PC</value>
+  </data>
+  <data name="CastPage_StreamMode_Transcode" xml:space="preserve">
+    <value>Convert to MP3 on this PC</value>
+  </data>
   <data name="GroupSpeakersPage_Title" xml:space="preserve">
     <value>Group speakers</value>
   </data>

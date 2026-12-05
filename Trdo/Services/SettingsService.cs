@@ -1196,6 +1196,56 @@ public static class SettingsService
         }
     }
 
+    private const string DlnaStreamModesKey = "DlnaStreamModes";
+    private const string DlnaLearnedModesKey = "DlnaLearnedModes";
+
+    /// <summary>How a stream is delivered to the DLNA renderer with this UDN, as chosen in the cast list. Auto when never set.</summary>
+    public static Playback.DlnaStreamMode GetDlnaStreamMode(string udn) =>
+        ReadDlnaMode(DlnaStreamModesKey, udn) ?? Playback.DlnaStreamMode.Auto;
+
+    public static void SetDlnaStreamMode(string udn, Playback.DlnaStreamMode mode) =>
+        WriteDlnaMode(DlnaStreamModesKey, udn, mode, dropAuto: true);
+
+    /// <summary>The mode Auto last found working for this renderer, or null when it has not settled on one.</summary>
+    public static Playback.DlnaStreamMode? GetLearnedDlnaMode(string udn) =>
+        ReadDlnaMode(DlnaLearnedModesKey, udn);
+
+    public static void SetLearnedDlnaMode(string udn, Playback.DlnaStreamMode mode) =>
+        WriteDlnaMode(DlnaLearnedModesKey, udn, mode, dropAuto: false);
+
+    private static Playback.DlnaStreamMode? ReadDlnaMode(string key, string udn)
+    {
+        try
+        {
+            return ApplicationData.Current.LocalSettings.Values.TryGetValue(key, out object? value)
+                ? Playback.DlnaStreamModeMap.Get(value as string, udn)
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void WriteDlnaMode(string key, string udn, Playback.DlnaStreamMode mode, bool dropAuto)
+    {
+        try
+        {
+            IPropertySet values = ApplicationData.Current.LocalSettings.Values;
+            values.TryGetValue(key, out object? current);
+            string updated = Playback.DlnaStreamModeMap.With(current as string, udn, mode, dropAuto);
+            if (!string.Equals(updated, current as string, StringComparison.Ordinal))
+            {
+                values[key] = updated;
+                LogChange(key, mode.ToString());
+            }
+        }
+        catch
+        {
+            // Silently fail if unable to save
+        }
+    }
+
     public static void ClearActiveSonosCast()
     {
         try

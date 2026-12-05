@@ -17,18 +17,20 @@ internal sealed class CastPickerSession : IDisposable
     private readonly DispatcherQueue _queue;
     private readonly ObservableCollection<CastDevice> _live = [];
     private readonly SonosController _probeController = new();
+    private readonly System.Net.Http.HttpClient _probeHttp = new() { Timeout = TimeSpan.FromSeconds(5) };
     private readonly SemaphoreSlim _probeGate = new(2);
     private CancellationTokenSource _lifetime = new();
     private TaskCompletionSource<bool> _liveChanged = NewSignal();
     private CastRendererDiscovery? _renderers;
     private SonosDiscovery? _sonos;
+    private DlnaDiscovery? _dlna;
     private long _generation;
     private bool _isChecking;
     private bool _isResetting;
     private bool _isDisposed;
 
     public ObservableCollection<CastDeviceEntry> Entries { get; } = [];
-    public bool IsScanning => _renderers is not null || _sonos is not null;
+    public bool IsScanning => _renderers is not null || _sonos is not null || _dlna is not null;
     public event EventHandler? Changed;
     public event EventHandler? NetworkChanged;
 
@@ -81,8 +83,10 @@ internal sealed class CastPickerSession : IDisposable
         _lifetime.Dispose();
         _renderers?.Dispose();
         _sonos?.Dispose();
+        _dlna?.Dispose();
         _renderers = null;
         _sonos = null;
+        _dlna = null;
         _live.Clear();
         Entries.Clear();
         _generation = _context.NetworkGeneration;
@@ -112,10 +116,26 @@ internal sealed class CastPickerSession : IDisposable
             sonos.Dispose();
         }
 
+        DlnaDiscovery dlna = new(_queue, _live);
+        try
+        {
+            if (dlna.Start())
+                _dlna = dlna;
+            else
+                dlna.Dispose();
+        }
+        catch (Exception ex)
+        {
+            LogService.Error("CastPickerSession", "DLNA discovery could not start", ex);
+            dlna.Dispose();
+        }
+
         foreach (CastHistoryDevice device in _context.RememberedDevices)
         {
             if (device.Protocol == CastProtocol.Sonos)
                 _ = ProbeAsync(device, _lifetime.Token);
+            else if (device.Protocol == CastProtocol.Dlna)
+                _ = ProbeDlnaAsync(device, _lifetime.Token);
         }
 
         _ = FinishInitialCheckAsync(_lifetime.Token);
@@ -170,6 +190,44 @@ internal sealed class CastPickerSession : IDisposable
                                    or SonosActionException or System.Xml.XmlException or FormatException)
         {
             LogService.Warn("CastPickerSession", $"Remembered Sonos availability check failed: {ex.Message}");
+        }
+        finally
+        {
+            if (entered)
+                _probeGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Checks a remembered DLNA renderer is reachable by reading its device description straight
+    /// away, rather than waiting for the next search round to hear from it.
+    /// </summary>
+    private async Task ProbeDlnaAsync(CastHistoryDevice remembered, CancellationToken cancellationToken)
+    {
+        bool entered = false;
+        try
+        {
+            await _probeGate.WaitAsync(cancellationToken);
+            entered = true;
+            if (remembered.Location is not { Length: > 0 } location)
+                throw new FormatException("A remembered DLNA location is missing.");
+
+            SonosDevice? device = await DlnaDiscovery.ResolveAsync(_probeHttp, location, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (device is null || !string.Equals(device.Uuid, remembered.Uuid, StringComparison.OrdinalIgnoreCase))
+                return;
+
+            // Discovery may have found it first.
+            if (!_live.Any(existing => existing.Dlna?.SameTargetAs(device) == true))
+                _live.Add(CastDevice.FromDlna(device));
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex) when (ex is System.Net.Http.HttpRequestException or OperationCanceledException
+                                   or System.Xml.XmlException or FormatException or ObjectDisposedException)
+        {
+            LogService.Warn("CastPickerSession", $"Remembered DLNA availability check failed: {ex.Message}");
         }
         finally
         {
@@ -322,9 +380,10 @@ internal sealed class CastPickerSession : IDisposable
             device = await ResolveAsync(entry, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             CastAttempt? attempt = _context.CreateAttempt(device);
-            if (device.Sonos is { } sonos)
+            if (device.UpnpTarget is { } upnp)
             {
-                await RadioPlayerService.Instance.SetSonosTargetAsync(sonos, cancellationToken, attempt);
+                // Sonos and DLNA renderers are both driven over UPnP by the same player path.
+                await RadioPlayerService.Instance.SetSonosTargetAsync(upnp, cancellationToken, attempt);
             }
             else
             {
@@ -386,6 +445,8 @@ internal sealed class CastPickerSession : IDisposable
         _lifetime.Cancel();
         _renderers?.Dispose();
         _sonos?.Dispose();
+        _dlna?.Dispose();
+        _probeHttp.Dispose();
         _probeController.Dispose();
         _lifetime.Dispose();
         _live.Clear();

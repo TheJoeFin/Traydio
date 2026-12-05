@@ -1048,8 +1048,11 @@ public sealed partial class PlayerViewModel : INotifyPropertyChanged
         ? string.Format(LocalizationService.GetString("PlayingPage_CastingTo", "Casting to {0}…"), CastTargetName)
         : LocalizationService.GetString("PlayingPage_Cast", "Cast…");
 
-    /// <summary>True while the audio goes to a Sonos player, which is when the speaker volume row is shown.</summary>
-    public bool IsCastingToSonos => _player.IsCastingToSonos;
+    /// <summary>
+    /// True while the audio goes to a Sonos player or DLNA renderer that has a volume service,
+    /// which is when the speaker volume row is shown.
+    /// </summary>
+    public bool IsCastingToSonos => _player.IsCastingToSonos && _player.SonosTarget is { HasVolumeControl: true };
 
     /// <summary>
     /// The Sonos player's own volume, 0–100. Distinct from <see cref="Volume"/>: a Sonos
