@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Threading;
@@ -43,12 +44,24 @@ public sealed partial class RadioPlayerService
     private SonosDevice? _sonosDevice;
     private SonosController? _sonosController;
     private LocalMediaHttpServer? _localMediaServer;
+
+    // What this PC is serving to a DLNA renderer for the current play, when its station is relayed
+    // or transcoded rather than fetched by the renderer itself. At most one is set.
+    private StreamRelayServer? _streamRelay;
+    private LibVlcTranscodeRelay? _transcodeRelay;
     private CancellationTokenSource? _sonosPollCts;
     private SonosPlaybackState _sonosState;
 
     // Bumped by every play, pause and target change so async work started for an earlier
     // request (a start still confirming, a stop still sending) recognises it is stale.
     private int _sonosSession;
+
+    // The address last handed to a DLNA renderer and when it began playing, so a renderer that drops
+    // the stream on its own timer can be reconnected (see TryRestartDlnaStreamAsync). A run shorter
+    // than the minimum counts as a real failure rather than a timer.
+    private string? _dlnaStreamUrl;
+    private DateTime _dlnaStreamStartedUtc;
+    private static readonly TimeSpan DlnaMinHealthyRun = TimeSpan.FromSeconds(20);
 
     // Bumped by every target change that gets past the no-op checks, so an older change can
     // tell a newer one replaced it (unlike _sonosSession, which a play or pause also bumps).
@@ -344,79 +357,17 @@ public sealed partial class RadioPlayerService
                 sourceUrl = _localMediaServer.Register(path, device.Address);
                 title = Path.GetFileNameWithoutExtension(path);
                 albumArt = null; // a favicon is a local path for these; nothing the speaker can fetch
+                await StartOnSpeakerAsync(device, controller, sourceUrl, title, albumArt, kind, resumingPaused, SonosStartTimeout, cancellationToken);
             }
-
-            var candidates = SonosPolicy.TransportUriCandidates(sourceUrl, kind);
-            if (candidates.Count == 0)
+            else if (device.IsDlna)
             {
-                throw new InvalidOperationException("There is no address to send to the speaker.");
+                // A DLNA renderer may not cope with the station as it is, so how it is delivered
+                // (directly, relayed through this PC, or transcoded) is chosen per device.
+                await StartDlnaRadioAsync(device, controller, streamUrl, title, albumArt, cancellationToken);
             }
-
-            bool needsUri = !(resumingPaused && string.Equals(_sonosCurrentUri, candidates[0], StringComparison.Ordinal));
-            if (needsUri)
+            else
             {
-                SonosActionException? rejected = null;
-                foreach (string uri in candidates)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    try
-                    {
-                        string didl = SonosPolicy.BuildDidlLite(title, albumArt, kind, uri);
-                        await controller.SetTransportUriAsync(device, uri, didl, cancellationToken);
-                        _sonosCurrentUri = uri;
-                        rejected = null;
-                        LogService.Info(SonosComponent, $"Speaker '{device.Name}' accepted {LogService.Redact(uri)}");
-                        break;
-                    }
-                    catch (SonosActionException ex) when (ex.ErrorCode is 714 or 716 or 402)
-                    {
-                        // Wrong container for this address; the next candidate may suit it.
-                        LogService.Warn(SonosComponent, $"Speaker rejected {LogService.Redact(uri)} (UPnP {ex.ErrorCode}); trying the next form");
-                        rejected = ex;
-                    }
-                }
-
-                if (rejected is not null)
-                {
-                    throw rejected;
-                }
-            }
-
-            await controller.PlayAsync(device, cancellationToken);
-
-            // Play returns before the player has fetched anything. Watch the transport until
-            // it reports PLAYING, or give up when it settles on STOPPED (a stream it cannot
-            // decode) or never gets there at all.
-            DateTime started = DateTime.UtcNow;
-            bool confirmed = false;
-            while (DateTime.UtcNow - started < SonosStartTimeout)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                await Task.Delay(SonosPollWhileStarting, cancellationToken);
-
-                SonosTransportState transport = await controller.GetTransportStateAsync(device, cancellationToken);
-                if (transport == SonosTransportState.Playing)
-                {
-                    confirmed = true;
-                    break;
-                }
-
-                if (transport is SonosTransportState.Stopped or SonosTransportState.NoMediaPresent &&
-                    DateTime.UtcNow - started > SonosStoppedGrace)
-                {
-                    throw new SonosActionException("Play", null,
-                        string.Format(
-                            LocalizationService.GetString("Sonos_StoppedUnexpectedly", "{0} stopped playing the stream."),
-                            device.Name));
-                }
-            }
-
-            if (!confirmed)
-            {
-                throw new SonosActionException("Play", null,
-                    string.Format(
-                        LocalizationService.GetString("Sonos_StartTimeout", "{0} did not start playing in time."),
-                        device.Name));
+                await StartOnSpeakerAsync(device, controller, sourceUrl, title, albumArt, kind, resumingPaused, SonosStartTimeout, cancellationToken);
             }
 
             if (session != Volatile.Read(ref _sonosSession))
@@ -456,6 +407,7 @@ public sealed partial class RadioPlayerService
 
             LogService.Error(SonosComponent, $"Playing on Sonos '{device.Name}' failed", ex);
             Debug.WriteLine($"[RadioPlayerService] Sonos play failed: {ex}");
+            DisposeStreamRelay(inBackground: true);
             SetSonosState(SonosPlaybackState.Idle);
 
             string detail = ex is SonosActionException { ErrorCode: null } plain
@@ -465,6 +417,303 @@ public sealed partial class RadioPlayerService
                     device.Name,
                     ex.Message);
             ReportPlaybackFailure(detail);
+        }
+    }
+
+    /// <summary>
+    /// Hands the speaker an address, plays it, and waits until it reports PLAYING. Throws when it
+    /// refuses the address, stops, or does not start within <paramref name="startTimeout"/>.
+    /// </summary>
+    private async Task StartOnSpeakerAsync(
+        SonosDevice device,
+        SonosController controller,
+        string sourceUrl,
+        string title,
+        string? albumArt,
+        AudioSourceKind kind,
+        bool resumingPaused,
+        TimeSpan startTimeout,
+        CancellationToken cancellationToken,
+        Func<bool>? hasPlaybackEvidence = null)
+    {
+        bool isDlna = device.IsDlna;
+        IReadOnlyList<string> candidates = isDlna
+            ? DlnaPolicy.TransportUriCandidates(sourceUrl)
+            : SonosPolicy.TransportUriCandidates(sourceUrl, kind);
+        if (candidates.Count == 0)
+        {
+            throw new InvalidOperationException("There is no address to send to the speaker.");
+        }
+
+        bool needsUri = !(resumingPaused && string.Equals(_sonosCurrentUri, candidates[0], StringComparison.Ordinal));
+        if (needsUri)
+        {
+            SonosActionException? rejected = null;
+            foreach (string uri in candidates)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string didl = isDlna
+                    ? DlnaPolicy.BuildDidlLite(title, albumArt, kind, uri)
+                    : SonosPolicy.BuildDidlLite(title, albumArt, kind, uri);
+
+                // Some DLNA renderers refuse metadata they cannot parse yet play the bare
+                // address, so a rejection is retried once without it.
+                string[] metadataForms = isDlna ? [didl, string.Empty] : [didl];
+                foreach (string metadata in metadataForms)
+                {
+                    try
+                    {
+                        await controller.SetTransportUriAsync(device, uri, metadata, cancellationToken);
+                        _sonosCurrentUri = uri;
+                        rejected = null;
+                        LogService.Info(SonosComponent, $"Speaker '{device.Name}' accepted {LogService.Redact(uri)}" +
+                            (metadata.Length == 0 ? " without metadata" : string.Empty));
+                        break;
+                    }
+                    catch (SonosActionException ex) when (isDlna
+                        ? DlnaPolicy.IsRetryableWithoutMetadata(ex.ErrorCode)
+                        : ex.ErrorCode is 714 or 716 or 402)
+                    {
+                        // Wrong container for this address; the next form may suit it.
+                        LogService.Warn(SonosComponent, $"Speaker rejected {LogService.Redact(uri)} (UPnP {ex.ErrorCode}); trying the next form");
+                        rejected = ex;
+                    }
+                }
+
+                if (rejected is null)
+                {
+                    break;
+                }
+            }
+
+            if (rejected is not null)
+            {
+                throw rejected;
+            }
+        }
+
+        await controller.PlayAsync(device, cancellationToken);
+
+        // Play returns before the player has fetched anything. Watch the transport until
+        // it reports PLAYING, or give up when it settles on STOPPED (a stream it cannot
+        // decode) or never gets there at all.
+        DateTime started = DateTime.UtcNow;
+        bool confirmed = false;
+        SonosTransportState? lastState = null;
+        TimeSpan lastPosition = TimeSpan.Zero;
+        while (DateTime.UtcNow - started < startTimeout)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await Task.Delay(SonosPollWhileStarting, cancellationToken);
+
+            SonosTransportState transport = await controller.GetTransportStateAsync(device, cancellationToken);
+            if (transport != lastState)
+            {
+                lastState = transport;
+                LogService.Info(SonosComponent, $"'{device.Name}' reports transport state {transport} while starting");
+            }
+
+            if (transport == SonosTransportState.Playing)
+            {
+                confirmed = true;
+                break;
+            }
+
+            // Many DLNA renderers never say PLAYING for a live stream; they sit in TRANSITIONING, or
+            // report something unexpected, while the audio plays. So the renderer counts as playing
+            // when there is other proof: it is pulling audio from this PC, or its position is moving.
+            if (isDlna && transport is not (SonosTransportState.Stopped or SonosTransportState.NoMediaPresent))
+            {
+                if (hasPlaybackEvidence?.Invoke() == true)
+                {
+                    LogService.Info(SonosComponent, $"'{device.Name}' is consuming the stream (state {transport}); treating it as playing");
+                    confirmed = true;
+                    break;
+                }
+
+                try
+                {
+                    SonosPositionInfo info = await controller.GetPositionInfoAsync(device, cancellationToken);
+                    if (info.Position >= TimeSpan.FromSeconds(2) && info.Position > lastPosition)
+                    {
+                        LogService.Info(SonosComponent, $"'{device.Name}' position is advancing (state {transport}); treating it as playing");
+                        confirmed = true;
+                        break;
+                    }
+
+                    lastPosition = info.Position;
+                }
+                catch (SonosActionException)
+                {
+                    // Position is optional; the other signals still apply.
+                }
+            }
+
+            if (transport is SonosTransportState.Stopped or SonosTransportState.NoMediaPresent &&
+                DateTime.UtcNow - started > SonosStoppedGrace)
+            {
+                throw new SonosActionException("Play", null,
+                    string.Format(
+                        LocalizationService.GetString("Sonos_StoppedUnexpectedly", "{0} stopped playing the stream."),
+                        device.Name));
+            }
+        }
+
+        if (!confirmed)
+        {
+            LogService.Warn(SonosComponent, $"'{device.Name}' never reported PLAYING; last state {lastState?.ToString() ?? "none"}, position {lastPosition}");
+            throw new SonosActionException("Play", null,
+                string.Format(
+                    LocalizationService.GetString("Sonos_StartTimeout", "{0} did not start playing in time."),
+                    device.Name));
+        }
+    }
+
+    /// <summary>
+    /// Starts a radio station on a DLNA renderer, trying the delivery modes in the order
+    /// <see cref="DlnaStreamModePolicy"/> plans. In Auto, a mode that fails moves on to the next and the
+    /// one that works is remembered for this device; an explicit choice is the only one tried. Throws
+    /// the last failure when nothing worked.
+    /// </summary>
+    private async Task StartDlnaRadioAsync(
+        SonosDevice device,
+        SonosController controller,
+        string streamUrl,
+        string title,
+        string? albumArt,
+        CancellationToken cancellationToken)
+    {
+        DlnaStreamMode chosen = SettingsService.GetDlnaStreamMode(device.Uuid);
+        IReadOnlyList<DlnaStreamMode> plan = DlnaStreamModePolicy.Plan(
+            chosen,
+            SettingsService.GetLearnedDlnaMode(device.Uuid),
+            SonosPolicy.LooksLikeHlsPlaylist(streamUrl),
+            LibVlcTranscodeRelay.IsAvailable);
+
+        // What the renderer says it can play. A renderer that only lists MP3 will accept a relayed AAC
+        // stream's address and then sit in TRANSITIONING silently, so Relay refuses a format it can't play.
+        HashSet<string> sinkTypes = [];
+        try
+        {
+            using CancellationTokenSource sinkTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            sinkTimeout.CancelAfter(TimeSpan.FromSeconds(4));
+            sinkTypes = DlnaPolicy.ParseSinkMimeTypes(await controller.GetSinkProtocolInfoAsync(device, sinkTimeout.Token));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            LogService.Info(SonosComponent, $"Could not read the formats '{device.Name}' accepts: {ex.Message}");
+        }
+
+        if (sinkTypes.Count > 0)
+        {
+            LogService.Info(SonosComponent, $"'{device.Name}' accepts: {string.Join(", ", sinkTypes)}");
+        }
+
+        for (int i = 0; i < plan.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            DlnaStreamMode mode = plan[i];
+            bool hasFallback = DlnaStreamModePolicy.ShouldTryNext(i, plan.Count);
+
+            try
+            {
+                DisposeStreamRelay(inBackground: true);
+                string url = streamUrl;
+                StreamRelayServer? relay = null;
+                if (mode == DlnaStreamMode.Relay)
+                {
+                    relay = new StreamRelayServer(streamUrl, PublishSonosStreamContent);
+                    _streamRelay = relay;
+                    url = await relay.StartAsync(device.Address, cancellationToken);
+                    if (!DlnaPolicy.SupportsMime(sinkTypes, relay.ContentType))
+                    {
+                        throw new InvalidOperationException(
+                            $"{device.Name} does not play {relay.ContentType}; the station needs converting to MP3.");
+                    }
+                }
+                else if (mode == DlnaStreamMode.Transcode)
+                {
+                    LibVlcTranscodeRelay transcode = await LibVlcTranscodeRelay.StartAsync(
+                        streamUrl, device.Address, PublishSonosStreamContent, cancellationToken);
+                    _transcodeRelay = transcode;
+
+                    // Serve the converted stream through the relay rather than straight from LibVLC: the
+                    // renderer may sit in TRANSITIONING while it plays, and the relay's byte count is what
+                    // proves it is pulling audio. LibVLC listens on every interface, so loopback works.
+                    Uri local = new(transcode.Url);
+                    relay = new StreamRelayServer(
+                        new UriBuilder(local) { Host = "127.0.0.1" }.Uri.AbsoluteUri, null);
+                    _streamRelay = relay;
+                    url = await relay.StartAsync(device.Address, cancellationToken);
+                }
+
+                await StartOnSpeakerAsync(
+                    device, controller, url, title, albumArt, AudioSourceKind.Radio,
+                    resumingPaused: false, DlnaStreamModePolicy.StartTimeout(isLastAttempt: !hasFallback), cancellationToken,
+                    hasPlaybackEvidence: relay is null ? null : () => relay.BytesServed >= DlnaStreamModePolicy.RelayEvidenceBytes);
+
+                if (chosen == DlnaStreamMode.Auto)
+                {
+                    SettingsService.SetLearnedDlnaMode(device.Uuid, mode);
+                }
+
+                _dlnaStreamUrl = url;
+                _dlnaStreamStartedUtc = DateTime.UtcNow;
+                LogService.Info(SonosComponent, $"DLNA renderer '{device.Name}' is playing via {mode}");
+                return;
+            }
+            catch (OperationCanceledException)
+            {
+                DisposeStreamRelay(inBackground: true);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                DisposeStreamRelay(inBackground: true);
+                if (!hasFallback)
+                {
+                    throw;
+                }
+
+                LogService.Warn(SonosComponent, $"DLNA renderer '{device.Name}' failed via {mode} ({ex.Message}); trying the next mode");
+                try
+                {
+                    using CancellationTokenSource quiet = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    quiet.CancelAfter(TimeSpan.FromSeconds(3));
+                    await controller.StopAsync(device, quiet.Token);
+                }
+                catch (Exception)
+                {
+                    // It may already be stopped; the next attempt sets a new address regardless.
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Stops whatever this PC is serving to a DLNA renderer for the current play. The transcoder is
+    /// stopped off the calling thread because LibVLC can block briefly doing so.
+    /// </summary>
+    private void DisposeStreamRelay(bool inBackground)
+    {
+        StreamRelayServer? relay = _streamRelay;
+        LibVlcTranscodeRelay? transcode = _transcodeRelay;
+        _streamRelay = null;
+        _transcodeRelay = null;
+
+        relay?.Dispose();
+        if (transcode is null)
+        {
+            return;
+        }
+
+        if (inBackground)
+        {
+            _ = Task.Run(transcode.Dispose);
+        }
+        else
+        {
+            transcode.Dispose();
         }
     }
 
@@ -492,6 +741,7 @@ public sealed partial class RadioPlayerService
         {
             _sonosCurrentUri = null;
             _sonosStreamContent = null;
+            DisposeStreamRelay(inBackground: true);
             StopMetadata();
         }
 
@@ -588,14 +838,22 @@ public sealed partial class RadioPlayerService
 
         // Kept across launches so startup recovery only ever takes back this app's own cast,
         // not a speaker someone else is playing the same station on (SonosRecoveryService).
-        if (state == SonosPlaybackState.Idle)
+        // Sonos only: a DLNA renderer is never taken back at startup, and must not clear or
+        // overwrite the record of a Sonos cast that may still be running.
+        bool recordsRecovery = _sonosDevice is not { IsDlna: true };
+        if (recordsRecovery && state == SonosPlaybackState.Idle)
         {
             SettingsService.ClearActiveSonosCast();
         }
-        else if (state == SonosPlaybackState.Playing && _activeSourceKind == AudioSourceKind.Radio &&
-                 _sonosDevice is { } castDevice && _streamUrl is { Length: > 0 } castStream)
+        else if (recordsRecovery && state == SonosPlaybackState.Playing && _activeSourceKind == AudioSourceKind.Radio &&
+                 _sonosDevice is { } castDevice &&
+                 (SonosPolicy.StreamUrlFromTransportUri(_sonosCurrentUri) ?? _streamUrl) is { Length: > 0 } castStream)
         {
-            SettingsService.SetActiveSonosCast(castDevice.Uuid, castStream);
+            // Both addresses: recovery checks the speaker is still on the stream it was given,
+            // then finds the station by its saved address - a playlist's, for a .pls/.m3u station,
+            // which is not what the speaker reports.
+            string stationUrl = _requestedStreamUrl is { Length: > 0 } requested ? requested : castStream;
+            SettingsService.SetActiveSonosCast(castDevice.Uuid, castStream, stationUrl);
         }
 
         bool wasPlaying = previous == SonosPlaybackState.Playing;
@@ -713,7 +971,11 @@ public sealed partial class RadioPlayerService
                         _sonosPosition = info.Position;
                         _sonosPositionSampledUtc = DateTime.UtcNow;
                         _sonosDuration = info.Duration;
-                        PublishSonosStreamContent(info.StreamContent);
+                        if (!device.IsDlna)
+                        {
+                            // A DLNA renderer reports no ICY title; the relay or transcoder supplies it.
+                            PublishSonosStreamContent(info.StreamContent);
+                        }
                         break;
 
                     case SonosTransportState.PausedPlayback:
@@ -723,6 +985,11 @@ public sealed partial class RadioPlayerService
 
                     case SonosTransportState.Stopped:
                     case SonosTransportState.NoMediaPresent:
+                        if (await TryRestartDlnaStreamAsync(device, controller, cancellationToken))
+                        {
+                            break;
+                        }
+
                         HandleSonosStoppedRemotely(device, transport);
                         break;
                 }
@@ -748,6 +1015,56 @@ public sealed partial class RadioPlayerService
     }
 
     /// <summary>
+    /// Some renderers (Encore closes each fetch after 60 seconds) drop a live stream on a timer even
+    /// though nothing is wrong. When a DLNA renderer stops by itself after a healthy run and this PC's
+    /// relay is still up, send it the same address again. Returns true if playback was restored. A stop
+    /// soon after a (re)start is a real failure and is not retried.
+    /// </summary>
+    private async Task<bool> TryRestartDlnaStreamAsync(
+        SonosDevice device, SonosController controller, CancellationToken cancellationToken)
+    {
+        StreamRelayServer? relay = _streamRelay;
+        string? url = _dlnaStreamUrl;
+        if (!device.IsDlna || _sonosUserStopped || _activeSourceKind != AudioSourceKind.Radio ||
+            relay is null || url is null ||
+            DateTime.UtcNow - _dlnaStreamStartedUtc < DlnaMinHealthyRun)
+        {
+            return false;
+        }
+
+        int session = Volatile.Read(ref _sonosSession);
+        LogService.Info(SonosComponent,
+            $"DLNA renderer '{device.Name}' ended the stream after {(DateTime.UtcNow - _dlnaStreamStartedUtc).TotalSeconds:0}s; reconnecting it");
+        try
+        {
+            long baseline = relay.BytesServed;
+            await StartOnSpeakerAsync(
+                device, controller, url, _currentStationName ?? "Traydio", _currentStationFaviconUrl, AudioSourceKind.Radio,
+                resumingPaused: false, TimeSpan.FromSeconds(10), cancellationToken,
+                hasPlaybackEvidence: () => relay.BytesServed - baseline >= DlnaStreamModePolicy.RelayEvidenceBytes);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            LogService.Warn(SonosComponent, $"Reconnecting '{device.Name}' failed: {ex.Message}");
+            return false;
+        }
+
+        if (session != Volatile.Read(ref _sonosSession))
+        {
+            return true; // superseded meanwhile; whoever did that owns the state now
+        }
+
+        _dlnaStreamStartedUtc = DateTime.UtcNow;
+        _sonosPositionSampledUtc = DateTime.UtcNow;
+        LogService.Info(SonosComponent, $"DLNA renderer '{device.Name}' is playing again");
+        return true;
+    }
+
+    /// <summary>
     /// The speaker stopped without being asked to by this app. For a local track that is the
     /// end of the file and the folder moves on; for a radio stream it means the stream
     /// dropped (or someone stopped it from the Sonos app), which is reported like any other
@@ -761,6 +1078,7 @@ public sealed partial class RadioPlayerService
         }
 
         _sonosCurrentUri = null;
+        DisposeStreamRelay(inBackground: true);
         if (SonosPolicy.IsNaturalEnd(_activeSourceKind, transport))
         {
             LogService.Info(SonosComponent, $"Sonos '{device.Name}' reached the end of the track");
@@ -809,6 +1127,11 @@ public sealed partial class RadioPlayerService
 
     private async Task RefreshSonosVolumeAsync(SonosDevice device, SonosController controller, CancellationToken cancellationToken)
     {
+        if (!device.HasVolumeControl)
+        {
+            return;
+        }
+
         // A reading taken while the user is dragging the slider would land after their
         // change and snap the thumb back, so recent local changes win over the speaker.
         if (DateTime.UtcNow - _sonosVolumeTouchedUtc < SonosVolumeEchoGuard)
@@ -873,7 +1196,7 @@ public sealed partial class RadioPlayerService
 
             SonosDevice? device = _sonosDevice;
             SonosController? controller = _sonosController;
-            if (device is null || controller is null)
+            if (device is null || controller is null || !device.HasVolumeControl)
             {
                 lock (_sonosVolumeLock)
                 {
@@ -922,6 +1245,7 @@ public sealed partial class RadioPlayerService
         SetSonosState(SonosPlaybackState.Idle);
         _sonosCurrentUri = null;
         _sonosStreamContent = null;
+        DisposeStreamRelay(inBackground: true);
 
         if (_activeSourceKind == AudioSourceKind.Radio)
         {
@@ -956,6 +1280,7 @@ public sealed partial class RadioPlayerService
 
         Interlocked.Increment(ref _sonosSession);
         StopSonosPolling();
+        DisposeStreamRelay(inBackground: false);
         _sonosDevice = null;
         _sonosState = SonosPlaybackState.Idle;
 

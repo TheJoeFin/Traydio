@@ -114,6 +114,22 @@ public sealed class SonosController : IDisposable
         ], cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// The formats a DLNA renderer says it can play, as its raw ConnectionManager Sink list. Null when
+    /// it has no ConnectionManager endpoint.
+    /// </summary>
+    public async Task<string?> GetSinkProtocolInfoAsync(SonosDevice device, CancellationToken cancellationToken)
+    {
+        if (device.ConnectionManagerControlUrl is not { } url)
+        {
+            return null;
+        }
+
+        string response = await InvokeAsync(url, DlnaPolicy.ConnectionManagerNamespace, "GetProtocolInfo",
+            [], cancellationToken).ConfigureAwait(false);
+        return SonosPolicy.ReadSoapValue(response, "Sink");
+    }
+
     public async Task<SonosTransportState> GetTransportStateAsync(SonosDevice device, CancellationToken cancellationToken)
     {
         string response = await InvokeAsync(device.AvTransportControlUrl, SonosPolicy.AvTransportNamespace, "GetTransportInfo",

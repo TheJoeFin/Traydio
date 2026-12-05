@@ -165,7 +165,7 @@ public sealed class LocalMediaHttpServer : IDisposable
         }
     }
 
-    private static async Task<(string, string, Dictionary<string, string>)?> ReadRequestAsync(NetworkStream stream, CancellationToken cancellationToken)
+    internal static async Task<(string, string, Dictionary<string, string>)?> ReadRequestAsync(NetworkStream stream, CancellationToken cancellationToken)
     {
         // Headers only; nothing this server accepts has a body.
         byte[] buffer = new byte[8192];

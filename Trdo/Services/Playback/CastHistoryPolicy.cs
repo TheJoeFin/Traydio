@@ -32,8 +32,8 @@ public static class CastHistoryPolicy
 
     public static bool Matches(CastHistoryDevice left, CastHistoryDevice right) =>
         left.Protocol == right.Protocol &&
-        (left.Protocol == CastProtocol.Sonos
-            ? !string.IsNullOrWhiteSpace(left.Uuid) &&
+        (left.Protocol is CastProtocol.Sonos or CastProtocol.Dlna
+            ?!string.IsNullOrWhiteSpace(left.Uuid) &&
               string.Equals(left.Uuid, right.Uuid, StringComparison.OrdinalIgnoreCase)
             : CastDevicePolicy.IsSameDevice(left.Name, left.RendererType, right.Name, right.RendererType));
 
@@ -175,6 +175,12 @@ public static class CastHistoryPolicy
                     (string.IsNullOrWhiteSpace(device.Uuid) || !IPAddress.TryParse(device.Address, out IPAddress? address) ||
                      IPAddress.IsLoopback(address) || address.Equals(IPAddress.Any) || device.Port is < 1 or > 65535))
                     throw new FormatException("Casting history contains an invalid Sonos endpoint.");
+
+                if (device.Protocol == CastProtocol.Dlna &&
+                    (string.IsNullOrWhiteSpace(device.Uuid) ||
+                     !Uri.TryCreate(device.Location, UriKind.Absolute, out Uri? location) ||
+                     location.Scheme != Uri.UriSchemeHttp || location.IsLoopback))
+                    throw new FormatException("Casting history contains an invalid DLNA endpoint.");
 
                 devices.Add(device);
             }

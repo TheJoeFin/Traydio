@@ -31,9 +31,10 @@ public sealed partial class TutorialWindow : WindowEx
         // Mark first run as complete
         SettingsService.MarkFirstRunComplete();
 
-        Close();
-
+        // Flyout first, so this is never the app's last open window at the moment it closes.
         if (App.Current is App currentApp)
             currentApp.ShowFlyout();
+
+        Close();
     }
 }

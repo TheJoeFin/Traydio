@@ -17,8 +17,17 @@ public sealed class SonosDevice
         IPAddress address,
         int port,
         IReadOnlyList<string>? rooms = null,
-        IReadOnlyList<string>? roomUuids = null)
+        IReadOnlyList<string>? roomUuids = null,
+        string? avTransportControlUrl = null,
+        string? renderingControlUrl = null,
+        string? descriptionUrl = null,
+        string? connectionManagerControlUrl = null)
     {
+        ConnectionManagerControlUrl = connectionManagerControlUrl;
+        _avTransportControlUrl = avTransportControlUrl;
+        _renderingControlUrl = renderingControlUrl;
+        DescriptionUrl = descriptionUrl;
+        IsDlna = descriptionUrl is not null;
         Uuid = uuid;
         Name = name;
         Kind = kind;
@@ -52,9 +61,51 @@ public sealed class SonosDevice
 
     public string BaseUrl => $"http://{Address}:{Port}";
 
-    public string AvTransportControlUrl => BaseUrl + "/MediaRenderer/AVTransport/Control";
+    // A Sonos player's endpoints are at fixed paths; a generic DLNA renderer publishes its own in
+    // its device description, so those are stored.
+    private readonly string? _avTransportControlUrl;
+    private readonly string? _renderingControlUrl;
 
-    public string RenderingControlUrl => BaseUrl + "/MediaRenderer/RenderingControl/Control";
+    public string AvTransportControlUrl => _avTransportControlUrl ?? BaseUrl + "/MediaRenderer/AVTransport/Control";
+
+    public string RenderingControlUrl => _renderingControlUrl ?? BaseUrl + "/MediaRenderer/RenderingControl/Control";
+
+    /// <summary>
+    /// True for a generic DLNA / UPnP MediaRenderer rather than a Sonos player. It is driven by
+    /// the same AVTransport and RenderingControl calls, but has no zone groups, no radio URI
+    /// scheme and no startup recovery, and may have no volume service at all.
+    /// </summary>
+    public bool IsDlna { get; }
+
+    /// <summary>A DLNA renderer's ConnectionManager endpoint, which lists the formats it accepts; null for Sonos or when it has none.</summary>
+    public string? ConnectionManagerControlUrl { get; }
+
+    /// <summary>The renderer's device-description URL; null for Sonos.</summary>
+    public string? DescriptionUrl { get; }
+
+    /// <summary>Whether <see cref="RenderingControlUrl"/> can be used to read and set volume.</summary>
+    public bool HasVolumeControl => !IsDlna || _renderingControlUrl is not null;
+
+    /// <summary>Builds the target for a renderer found by <see cref="DlnaDiscovery"/>, or null when its address cannot be read.</summary>
+    public static SonosDevice? FromDlna(DlnaDescription description, string locationUrl)
+    {
+        if (!Uri.TryCreate(locationUrl, UriKind.Absolute, out Uri? location) ||
+            !IPAddress.TryParse(location.Host, out IPAddress? address))
+        {
+            return null;
+        }
+
+        return new SonosDevice(
+            description.Udn,
+            CastDevicePolicy.DisplayName(description.FriendlyName),
+            "DLNA",
+            address,
+            location.Port,
+            avTransportControlUrl: description.AvTransportControlUrl,
+            renderingControlUrl: description.RenderingControlUrl,
+            descriptionUrl: location.AbsoluteUri,
+            connectionManagerControlUrl: description.ConnectionManagerControlUrl);
+    }
 
     public string ZoneGroupTopologyControlUrl => BaseUrl + "/ZoneGroupTopology/Control";
 

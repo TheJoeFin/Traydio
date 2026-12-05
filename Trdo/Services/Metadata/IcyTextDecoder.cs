@@ -1,5 +1,6 @@
 using System;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Trdo.Services.Metadata;
 
@@ -45,6 +46,17 @@ public static class IcyTextDecoder
         }
     }
 
+    private static readonly Regex UnicodeEscape = new(@"\\u([0-9A-Fa-f]{4})", RegexOptions.Compiled);
+
+    /// <summary>
+    /// Some stations send JSON-style escapes as literal text (e.g. "You're My Heart").
+    /// Converts each \uXXXX sequence to its character; surrogate pairs recombine naturally.
+    /// </summary>
+    public static string UnescapeUnicode(string text) =>
+        text.Contains("\\u", StringComparison.Ordinal)
+            ? UnicodeEscape.Replace(text, m => ((char)Convert.ToInt32(m.Groups[1].Value, 16)).ToString())
+            : text;
+
     /// <summary>
     /// Cyrillic text in Windows-1251 is made of words whose letters are almost all high bytes
     /// (0xC0-0xFF), whereas Western text in a legacy codepage has the odd accented letter inside
@@ -68,7 +80,7 @@ public static class IcyTextDecoder
                 return false;
             }
 
-            if (isHigh || b is >= (byte)'A' and <= (byte)'Z' or >= (byte)'a' and <= (byte)'z')
+            if (isHigh || b is (>= (byte)'A' and <= (byte)'Z') or (>= (byte)'a' and <= (byte)'z'))
             {
                 runLength++;
                 if (isHigh)
@@ -97,7 +109,7 @@ public static class IcyTextDecoder
     }
 
     private static bool IsWindows1251CyrillicLetter(byte b) =>
-        b >= 0xC0
+        b is >= 0xC0
         // Ё ё, plus the Ukrainian/Belarusian letters Є є І і Ї ї Ў ў
-        || b is 0xA8 or 0xB8 or 0xAA or 0xBA or 0xB2 or 0xB3 or 0xAF or 0xBF or 0xA1 or 0xA2;
+        or 0xA8 or 0xB8 or 0xAA or 0xBA or 0xB2 or 0xB3 or 0xAF or 0xBF or 0xA1 or 0xA2;
 }

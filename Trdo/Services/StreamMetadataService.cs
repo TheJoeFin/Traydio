@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Trdo.Models;
@@ -513,7 +512,8 @@ public sealed partial class StreamMetadataService : IDisposable
 
             if (titleEnd > titleStart)
             {
-                metadata.StreamTitle = metadataStr[titleStart..titleEnd];
+                // Some stations send JSON-style escapes ("You're") as literal text.
+                metadata.StreamTitle = IcyTextDecoder.UnescapeUnicode(metadataStr[titleStart..titleEnd]);
                 Debug.WriteLine($"[StreamMetadataService] StreamTitle: {metadata.StreamTitle}");
 
                 // Check if this is the "Artist - text=" format (iHeartRadio variant)

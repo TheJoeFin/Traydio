@@ -43,6 +43,14 @@ public sealed class IcyTextDecoderTests
     }
 
     [TestMethod]
+    public void LiteralUnicodeEscapes_AreConverted()
+    {
+        Assert.AreEqual("You're My Heart, You're My Soul'98", IcyTextDecoder.UnescapeUnicode(@"You're My Heart, You're My Soul'98"));
+        Assert.AreEqual("Zażółć \U0001F600", IcyTextDecoder.UnescapeUnicode(@"Zażółć 😀"));
+        Assert.AreEqual("No escapes", IcyTextDecoder.UnescapeUnicode("No escapes"));
+    }
+
+    [TestMethod]
     public void Ascii_IsUnchanged()
     {
         Assert.AreEqual("Daft Punk - Something About Us", IcyTextDecoder.Decode(Encoding.ASCII.GetBytes("Daft Punk - Something About Us")));

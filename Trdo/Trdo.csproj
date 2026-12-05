@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <TargetFramework>net11.0-windows10.0.19041.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
     <RootNamespace>Trdo</RootNamespace>
     <AssemblyName>Trdo</AssemblyName>
@@ -79,8 +79,8 @@
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
-    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.28000.2957" />
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.6.5" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.28000.3231" />
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.0" />
     <PackageReference Include="NAudio" Version="3.3.0" />
     <PackageReference Include="TagLibSharp" Version="2.3.0" />
     <PackageReference Include="VideoLAN.LibVLC.Windows" Version="3.0.24" />
@@ -231,9 +231,15 @@
     <VlcPrunedPlugin Include="plugins\spu\%2A%2A" />
     <VlcPrunedPlugin Include="plugins\text_renderer\%2A%2A" />
     <VlcPrunedPlugin Include="plugins\visualization\%2A%2A" />
-    <VlcPrunedPlugin Include="plugins\stream_out\%2A%2A" />
-    <VlcPrunedPlugin Include="plugins\mux\%2A%2A" />
-    <VlcPrunedPlugin Include="plugins\access_output\%2A%2A" />
+    <!--
+      stream_out / mux / access_output: kept only for DLNA "Convert to MP3" (LibVLCSharp transcode relay:
+      #transcode{acodec=mp3}:std{access=http,mux=raw}). That needs stream_out_transcode, stream_out_standard,
+      mux_dummy (the "raw" mux) and access_output_http; everything else in these folders is still dropped.
+      Without them LibVLC fails to open the output chain and logs nothing useful.
+    -->
+    <VlcPrunedPlugin Include="plugins\stream_out\libstream_out_autodel_plugin.dll;plugins\stream_out\libstream_out_bridge_plugin.dll;plugins\stream_out\libstream_out_chromaprint_plugin.dll;plugins\stream_out\libstream_out_chromecast_plugin.dll;plugins\stream_out\libstream_out_cycle_plugin.dll;plugins\stream_out\libstream_out_delay_plugin.dll;plugins\stream_out\libstream_out_description_plugin.dll;plugins\stream_out\libstream_out_display_plugin.dll;plugins\stream_out\libstream_out_dummy_plugin.dll;plugins\stream_out\libstream_out_duplicate_plugin.dll;plugins\stream_out\libstream_out_es_plugin.dll;plugins\stream_out\libstream_out_gather_plugin.dll;plugins\stream_out\libstream_out_mosaic_bridge_plugin.dll;plugins\stream_out\libstream_out_record_plugin.dll;plugins\stream_out\libstream_out_rtp_plugin.dll;plugins\stream_out\libstream_out_setid_plugin.dll;plugins\stream_out\libstream_out_smem_plugin.dll;plugins\stream_out\libstream_out_stats_plugin.dll" />
+    <VlcPrunedPlugin Include="plugins\mux\libmux_asf_plugin.dll;plugins\mux\libmux_avi_plugin.dll;plugins\mux\libmux_mp4_plugin.dll;plugins\mux\libmux_mpjpeg_plugin.dll;plugins\mux\libmux_ogg_plugin.dll;plugins\mux\libmux_ps_plugin.dll;plugins\mux\libmux_ts_plugin.dll;plugins\mux\libmux_wav_plugin.dll" />
+    <VlcPrunedPlugin Include="plugins\access_output\libaccess_output_dummy_plugin.dll;plugins\access_output\libaccess_output_file_plugin.dll;plugins\access_output\libaccess_output_livehttp_plugin.dll;plugins\access_output\libaccess_output_rist_plugin.dll;plugins\access_output\libaccess_output_shout_plugin.dll;plugins\access_output\libaccess_output_srt_plugin.dll;plugins\access_output\libaccess_output_udp_plugin.dll" />
     <VlcPrunedPlugin Include="plugins\services_discovery\%2A%2A" />
     <VlcPrunedPlugin Include="plugins\meta_engine\%2A%2A" />
     <VlcPrunedPlugin Include="plugins\keystore\%2A%2A" />

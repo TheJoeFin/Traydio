@@ -1,9 +1,9 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
-using Microsoft.UI.Xaml.Controls.Primitives;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -41,7 +41,7 @@ public sealed partial class CastPage : Page
     }
 
     private void GroupSpeakersButton_Click(object sender, RoutedEventArgs e) =>
-        (FindShellViewModel())?.NavigateToGroupSpeakersPage();
+        FindShellViewModel()?.NavigateToGroupSpeakersPage();
 
     private ShellViewModel? FindShellViewModel()
     {
@@ -129,7 +129,7 @@ public sealed partial class CastPage : Page
     private void DeviceItem_ContextRequested(UIElement sender, ContextRequestedEventArgs args)
     {
         if (sender is not FrameworkElement { DataContext: CastDeviceEntry entry } element ||
-            BuildGroupMenu(entry) is not { } menu)
+            (BuildGroupMenu(entry) ?? BuildStreamModeMenu(entry)) is not { } menu)
         {
             return;
         }
@@ -139,6 +139,46 @@ public sealed partial class CastPage : Page
             menu.ShowAt(element, new FlyoutShowOptions { Position = position });
         else
             menu.ShowAt(element);
+    }
+
+    /// <summary>
+    /// Right-click on a DLNA renderer: how the stream reaches it. Direct has the device fetch the
+    /// station itself; Relay and Transcode send it through this PC for devices that cannot. Works
+    /// for an offline remembered device too, since it only records a choice.
+    /// </summary>
+    private static MenuFlyout? BuildStreamModeMenu(CastDeviceEntry entry)
+    {
+        if (entry.Device is not { Protocol: CastProtocol.Dlna, Uuid: { Length: > 0 } udn })
+            return null;
+
+        DlnaStreamMode current = SettingsService.GetDlnaStreamMode(udn);
+        MenuFlyout menu = new();
+        menu.Items.Add(new MenuFlyoutItem
+        {
+            Text = LocalizationService.GetString("CastPage_StreamMode_Header", "How the stream reaches this device"),
+            IsEnabled = false,
+        });
+
+        (DlnaStreamMode Mode, string Key, string Fallback)[] modes =
+        [
+            (DlnaStreamMode.Auto, "CastPage_StreamMode_Auto", "Automatic (recommended)"),
+            (DlnaStreamMode.Direct, "CastPage_StreamMode_Direct", "Direct - the device fetches the station"),
+            (DlnaStreamMode.Relay, "CastPage_StreamMode_Relay", "Relay through this PC"),
+            (DlnaStreamMode.Transcode, "CastPage_StreamMode_Transcode", "Convert to MP3 on this PC"),
+        ];
+
+        foreach ((DlnaStreamMode mode, string key, string fallback) in modes)
+        {
+            ToggleMenuFlyoutItem item = new()
+            {
+                Text = LocalizationService.GetString(key, fallback),
+                IsChecked = mode == current,
+            };
+            item.Click += (_, _) => SettingsService.SetDlnaStreamMode(udn, mode);
+            menu.Items.Add(item);
+        }
+
+        return menu;
     }
 
     private MenuFlyout? BuildGroupMenu(CastDeviceEntry entry)
