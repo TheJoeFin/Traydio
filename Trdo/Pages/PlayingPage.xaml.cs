@@ -68,6 +68,22 @@ public sealed partial class PlayingPage : Page
         Debug.WriteLine("[PlayingPage] ViewModel assigned and DataContext set");
         NowPlayingMarqueeText.MarqueeCompleted += NowPlayingMarqueeText_MarqueeCompleted;
 
+        // Ctrl+K opens the casting page, the same as the Cast item in the play button's menu.
+        KeyboardAccelerator castAccelerator = new()
+        {
+            Key = VirtualKey.K,
+            Modifiers = Windows.System.VirtualKeyModifiers.Control,
+        };
+        castAccelerator.Invoked += (_, args) =>
+        {
+            args.Handled = true;
+            if (ViewModel.CanCast)
+            {
+                OpenCastPage();
+            }
+        };
+        KeyboardAccelerators.Add(castAccelerator);
+
         // Subscribe to property changes to update UI
         ViewModel.PropertyChanged += ViewModel_PropertyChanged;
 
