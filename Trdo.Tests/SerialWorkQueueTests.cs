@@ -174,7 +174,8 @@ public sealed class SerialWorkQueueTests
 
         for (int i = 0; i < 5; i++)
         {
-            queue.Enqueue(() =>
+            // Deliberately not awaited: the test is that Idle covers everything queued.
+            _ = queue.Enqueue(() =>
             {
                 Thread.Sleep(5);
                 Interlocked.Increment(ref completed);
