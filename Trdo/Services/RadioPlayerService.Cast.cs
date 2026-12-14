@@ -174,10 +174,22 @@ public sealed partial class RadioPlayerService
                 // The rebuild applies the renderer while the player is idle and then re-opens
                 // the stream on LibVLC, so LibVLC never has to hot-swap outputs under a live
                 // input, and a stream that was on the native engine moves across.
-                bool started = await RebuildPlaybackPipelineInternalAsync(
-                    recycleBackend: false,
-                    cancellationToken,
-                    reconfigure: ApplyRenderer);
+                // It runs as a playback attempt so the watchdog waits for it instead of
+                // starting a recovery of its own while the stream is being re-opened.
+                PlaybackAttempt castAttempt = BeginPlaybackAttempt("cast target change");
+                bool started = false;
+                try
+                {
+                    started = await RebuildPlaybackPipelineInternalAsync(
+                        recycleBackend: false,
+                        cancellationToken,
+                        reconfigure: ApplyRenderer);
+                }
+                finally
+                {
+                    SettlePlaybackAttempt(castAttempt, started);
+                }
+
                 if (!started)
                     throw new InvalidOperationException(LocalizationService.GetString(
                         "CastDeviceDialog_StartFailed", "The device did not start playing."));

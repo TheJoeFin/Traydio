@@ -198,13 +198,22 @@ internal static class HlsStreamHelper
         return (data[0] << 21) | (data[1] << 14) | (data[2] << 7) | data[3];
     }
 
+    // The HEAD probe only decides HLS versus a plain stream, and any failure already means
+    // "plain stream". Without its own limit it inherited the HttpClient's 30s timeout, so a
+    // server that accepted the connection and never answered held up the native engine's
+    // prepare for half a minute before it even tried to play.
+    private static readonly TimeSpan HeadProbeTimeout = TimeSpan.FromSeconds(5);
+
     public static async Task<bool> IsHlsContentTypeAsync(HttpClient httpClient, Uri uri, CancellationToken cancellationToken)
     {
         try
         {
+            using CancellationTokenSource probeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            probeTimeout.CancelAfter(HeadProbeTimeout);
+
             using HttpRequestMessage request = new(HttpMethod.Head, uri);
             request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
-            using HttpResponseMessage response = await httpClient.SendAsync(request, cancellationToken);
+            using HttpResponseMessage response = await httpClient.SendAsync(request, probeTimeout.Token);
             if (!response.IsSuccessStatusCode)
             {
                 return false;

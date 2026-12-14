@@ -75,11 +75,9 @@ public sealed partial class RadioPlayerService : IDisposable
     // and Play()/Pause() reading the OUTGOING source's kind for as long as it is still the one
     // on screen; see the ordering comment in TransitionToStationAsync.
     private AudioSourceKind _activeSourceKind = AudioSourceKind.Radio;
-    private CancellationTokenSource? _playAttemptCts;
     private int _consecutivePlaybackFailures;
     private bool _hasReportedPlaybackFailure;
     private const int MaxConsecutivePlaybackFailures = 3;
-    private static readonly TimeSpan MinPlaybackConfirmationTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan FadeInDuration = TimeSpan.FromMilliseconds(350);
     private static readonly TimeSpan FadeOutDuration = TimeSpan.FromMilliseconds(220);
     private static readonly TimeSpan FadeStepInterval = TimeSpan.FromMilliseconds(20);
@@ -577,6 +575,19 @@ public sealed partial class RadioPlayerService : IDisposable
             currentState = _player.PlaybackSession.PlaybackState;
             isPlaying = currentState == MediaPlaybackState.Playing;
             isBuffering = currentState is MediaPlaybackState.Opening or MediaPlaybackState.Buffering;
+
+            // The native MediaPlayer keeps raising state changes after playback has moved to
+            // LibVLC: clearing its source on the switch reads back as Opening and then Closed.
+            // Those describe an engine that is no longer playing anything. Passing them on told
+            // the UI "stopped", or "buffering" (which starts radio static), over a LibVLC stream
+            // that was playing fine.
+            if (_playbackEngineSelector is not null && ActivePlaybackBackend != PlaybackBackendKind.Native)
+            {
+                LogService.Info("RadioPlayerService",
+                    $"Stale event ignored: native state -> {currentState} while {ActivePlaybackBackend} is the active engine");
+                return;
+            }
+
             LogService.Info("RadioPlayerService", $"Native state -> {currentState} (isPlaying={isPlaying}, isBuffering={isBuffering}, _isUserPaused={_isUserPaused})");
             Debug.WriteLine($"[RadioPlayerService] PlaybackStateChanged event: IsPlaying={isPlaying}, IsBuffering={isBuffering}, State={currentState}, IsInternalChange={_isInternalStateChange}");
 
@@ -657,15 +668,25 @@ public sealed partial class RadioPlayerService : IDisposable
             // Suppress the false "buffering" reading a user pause's source teardown
             // produces - see _isUserPaused. A real start/switch clears the flag before
             // its own buffering happens, so that signal still comes through untouched.
-            if (_isUserPaused && isBuffering)
+            //
+            // Manual buffering is folded in as the LibVLC path already does: the native engine
+            // reads Paused while the play path holds it for the user's buffer setting, and
+            // raising "not buffering" from that would stop radio static in the middle of the wait.
+            bool effectiveIsBuffering = isBuffering || _isManuallyBuffering;
+            if (_isUserPaused && effectiveIsBuffering)
             {
                 LogService.Info("RadioPlayerService",
                     $"Suppressed BufferingStateChanged(true) from native state {currentState} - _isUserPaused is set");
             }
+            else if (SuppressBufferingAfterFailure(effectiveIsBuffering, $"native state {currentState}"))
+            {
+                // Logged by SuppressBufferingAfterFailure.
+            }
             else
             {
-                LogService.Info("RadioPlayerService", $"Raising BufferingStateChanged({isBuffering}) from native state {currentState}");
-                BufferingStateChanged?.Invoke(this, isBuffering);
+                LogService.Info("RadioPlayerService",
+                    $"Raising BufferingStateChanged({effectiveIsBuffering}) from native state {currentState} (manual={_isManuallyBuffering})");
+                BufferingStateChanged?.Invoke(this, effectiveIsBuffering);
             }
 
             ScheduleSystemMediaTransportControlsUpdate();
@@ -1125,22 +1146,22 @@ public sealed partial class RadioPlayerService : IDisposable
             return;
         }
 
-        // Cancel any in-flight play attempt (e.g. still buffering) before starting a new one
-        CancelPendingPlayAttempt();
-        _playAttemptCts = new CancellationTokenSource();
+        // Supersedes any in-flight attempt (still buffering, a watchdog retry, an engine
+        // fallback): its token is cancelled and it stands down.
+        PlaybackAttempt attempt = BeginPlaybackAttempt("user play");
 
         if (UsesSonosForActiveSource)
         {
             // The speaker fetches the stream itself; nothing here buffers or plays. See
             // RadioPlayerService.Sonos.cs.
-            _ = PlayOnSonosAsync(_playAttemptCts.Token);
+            _ = PlayOnSonosAsync(attempt.Token);
             Debug.WriteLine($"=== Play END (sonos) ===");
             return;
         }
 
         // Always use buffer-aware playback to apply buffer settings
-        // Fire and forget - PlayWithBufferAsync handles everything including buffering
-        _ = PlayWithBufferInternalAsync(_playAttemptCts.Token);
+        // Fire and forget - PlayWithBufferInternalAsync owns the attempt until it settles or fails
+        _ = PlayWithBufferInternalAsync(attempt);
 
         Debug.WriteLine($"=== Play END ===");
     }
@@ -1192,41 +1213,19 @@ public sealed partial class RadioPlayerService : IDisposable
     }
 
     /// <summary>
-    /// Whether the user currently wants audio: either a backend is already playing, or a play
-    /// attempt started by <see cref="Play"/> is still in flight. Pause and Stop cancel that
-    /// attempt, so this turns false as soon as the user backs out.
-    /// <para>
-    /// Recovery paths need this rather than <c>ActiveBackend.IsPlaying</c>: they run because a
-    /// backend just failed, and a backend that failed on the first play never reached Playing
-    /// at all.
-    /// </para>
-    /// </summary>
-    private bool IsPlaybackWanted =>
-        IsPlaying || _playAttemptCts is { IsCancellationRequested: false };
-
-    /// <summary>
-    /// Cancels an in-flight play attempt started by Play(), if one is pending.
-    /// Used so a play/pause toggle received while still buffering aborts the attempt
-    /// instead of letting it resume playback after the user already asked to stop.
-    /// </summary>
-    private void CancelPendingPlayAttempt()
-    {
-        if (_playAttemptCts is null)
-            return;
-
-        Debug.WriteLine("[RadioPlayerService] Cancelling in-flight play attempt");
-        _playAttemptCts.Cancel();
-        _playAttemptCts.Dispose();
-        _playAttemptCts = null;
-    }
-
-    /// <summary>
     /// Internal method that handles buffered playback asynchronously.
     /// This is called by Play() to apply buffer settings every time playback starts.
     /// The stream is paused during buffering, then resumed once sufficient buffer is achieved.
+    /// <para>
+    /// Owns <paramref name="attempt"/> until it settles or fails. Once a newer attempt (or a
+    /// pause) supersedes it, it stops touching the pipeline: the code that superseded it owns
+    /// the pipeline now.
+    /// </para>
     /// </summary>
-    private async Task PlayWithBufferInternalAsync(CancellationToken cancellationToken)
+    private async Task PlayWithBufferInternalAsync(PlaybackAttempt attempt)
     {
+        CancellationToken cancellationToken = attempt.Token;
+
         try
         {
             // Recreate the playback source whenever there isn't a live one to resume,
@@ -1258,7 +1257,7 @@ public sealed partial class RadioPlayerService : IDisposable
                     LogService.Error("RadioPlayerService", $"Prepare failed: {prepareResult.ErrorMessage}");
                     Debug.WriteLine($"[RadioPlayerService] Prepare failed: {prepareResult.ErrorMessage}");
                     SetManualBuffering(false);
-                    ReportPlaybackFailure(prepareResult.ErrorMessage);
+                    FailPlaybackAttempt(attempt, prepareResult.ErrorMessage);
                     return;
                 }
 
@@ -1345,9 +1344,6 @@ public sealed partial class RadioPlayerService : IDisposable
             _wasExternalPause = false;
             Debug.WriteLine("[RadioPlayerService] Cleared external pause flag");
 
-            _watchdog.NotifyUserIntentionToPlay();
-            Debug.WriteLine("[RadioPlayerService] Notified watchdog of user intention to play");
-
             // Ensure metadata providers are running for the active backend
             StartMetadataForActiveBackend();
             Debug.WriteLine("[RadioPlayerService] Ensured metadata for active backend");
@@ -1358,24 +1354,39 @@ public sealed partial class RadioPlayerService : IDisposable
             // Play() is fire-and-forget on both engines, so reaching here proves nothing.
             // Verify the engine actually produced playback and switch to the other one if
             // it did not, rather than leaving the user with a silent player and no error.
-            if (!await ConfirmPlaybackOrSwitchEngineAsync(cancellationToken))
+            if (await ConfirmPlaybackOrSwitchEngineAsync(cancellationToken))
+            {
+                // Only now does the watchdog take over. Arming it before confirmation let its
+                // health poll fire a retry while this attempt was still connecting.
+                if (SettlePlaybackAttempt(attempt, confirmed: true))
+                {
+                    _watchdog.NotifyUserIntentionToPlay();
+                }
+            }
+            else
             {
                 SetManualBuffering(false);
                 string? diagnosis = await DiagnoseStreamFailureAsync(cancellationToken);
-                ReportPlaybackFailure(diagnosis, tooManyAttempts: true);
+                FailPlaybackAttempt(attempt, diagnosis ?? _lastAttemptFailureDetail, tooManyAttempts: true);
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (!_attempts.IsCurrent(attempt))
         {
-            Debug.WriteLine("[RadioPlayerService] Play attempt cancelled (user requested pause/toggle during buffering)");
-
-            // Make sure playback doesn't sneak in after the user asked to stop
-            SetInternalStateChange(true);
-            ActiveBackend.Pause();
-            SetManualBuffering(false);
+            // Superseded by a pause, a station change or a newer play, which has already done
+            // its own cleanup and owns the pipeline now. Pausing the backend here, as this
+            // handler used to, paused the attempt that replaced this one.
+            LogService.Info(AttemptLog, $"Attempt #{attempt.Generation} (user play) superseded; standing down");
         }
         catch (Exception ex)
         {
+            if (!_attempts.IsCurrent(attempt))
+            {
+                // Typically the source being torn down underneath it by whatever superseded it.
+                // Retrying below would fight the attempt that replaced this one.
+                LogService.Info(AttemptLog, $"Attempt #{attempt.Generation} (user play) superseded; ignoring {ex.GetType().Name}: {ex.Message}");
+                return;
+            }
+
             Debug.WriteLine($"[RadioPlayerService] EXCEPTION in PlayWithBufferInternalAsync: {ex.Message}");
             Debug.WriteLine($"[RadioPlayerService] Exception details: {ex}");
 
@@ -1392,7 +1403,7 @@ public sealed partial class RadioPlayerService : IDisposable
                 if (!prepareResult.Success)
                 {
                     Debug.WriteLine($"[RadioPlayerService] Retry prepare failed: {prepareResult.ErrorMessage}");
-                    ReportPlaybackFailure(prepareResult.ErrorMessage, tooManyAttempts: true);
+                    FailPlaybackAttempt(attempt, prepareResult.ErrorMessage, tooManyAttempts: true);
                     return;
                 }
 
@@ -1426,18 +1437,26 @@ public sealed partial class RadioPlayerService : IDisposable
 
                 _wasExternalPause = false;
                 _hasPlayedOnce = true;
-                _watchdog.NotifyUserIntentionToPlay();
                 StartMetadataForActiveBackend();
+
+                // Not confirmed here: hand the pipeline back and let the watchdog judge it.
+                if (SettlePlaybackAttempt(attempt, confirmed: false))
+                {
+                    _watchdog.NotifyUserIntentionToPlay();
+                }
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (!_attempts.IsCurrent(attempt))
             {
-                Debug.WriteLine("[RadioPlayerService] Play attempt cancelled during retry (user requested pause/toggle during buffering)");
-                SetInternalStateChange(true);
-                ActiveBackend.Pause();
-                SetManualBuffering(false);
+                LogService.Info(AttemptLog, $"Attempt #{attempt.Generation} (user play) superseded during its retry; standing down");
             }
             catch (Exception retryEx)
             {
+                if (!_attempts.IsCurrent(attempt))
+                {
+                    LogService.Info(AttemptLog, $"Attempt #{attempt.Generation} (user play) superseded during its retry; ignoring {retryEx.GetType().Name}");
+                    return;
+                }
+
                 SetInternalStateChange(false);
 
                 // Clear manual buffering state on retry failure
@@ -1447,7 +1466,7 @@ public sealed partial class RadioPlayerService : IDisposable
                 Debug.WriteLine($"[RadioPlayerService] EXCEPTION on retry: {retryEx.Message}");
                 // Log the error but don't throw - this is a fire-and-forget async method.
                 // Surface the failure to the user after exhausting the retry.
-                ReportPlaybackFailure(retryEx.Message, tooManyAttempts: true);
+                FailPlaybackAttempt(attempt, retryEx.Message, tooManyAttempts: true);
             }
         }
     }
@@ -1509,11 +1528,12 @@ public sealed partial class RadioPlayerService : IDisposable
     /// Starts playback and waits for sufficient buffer based on current buffer level setting.
     /// Uses MediaPlaybackSession.GetBufferedRanges to monitor buffering progress.
     /// The stream is paused during buffering, then resumed once sufficient buffer is achieved.
-    /// This method is primarily used by the watchdog for recovery scenarios that need cancellation support.
+    /// This method is used by the recovery and rebuild paths, which always run inside a playback
+    /// attempt (see RadioPlayerService.Attempts.cs); the token is that attempt's.
     /// </summary>
     /// <param name="cancellationToken">Cancellation token to cancel waiting</param>
     /// <returns>True if playback started with sufficient buffer, false if cancelled or timeout</returns>
-    public async Task<bool> PlayWithBufferAsync(CancellationToken cancellationToken = default)
+    private async Task<bool> PlayWithBufferAsync(CancellationToken cancellationToken = default)
     {
         Debug.WriteLine($"=== PlayWithBufferAsync START ===");
         Debug.WriteLine($"[RadioPlayerService] Required buffer duration: {RequiredBufferDuration.TotalMilliseconds}ms");
@@ -1654,7 +1674,6 @@ public sealed partial class RadioPlayerService : IDisposable
             }
 
             _wasExternalPause = false;
-            _watchdog.NotifyUserIntentionToPlay();
             StartMetadataForActiveBackend();
             Debug.WriteLine("[RadioPlayerService] Ensured metadata for active backend (PlayWithBufferAsync)");
 
@@ -1667,7 +1686,15 @@ public sealed partial class RadioPlayerService : IDisposable
                 PlaybackConfirmationTimeout,
                 cancellationToken);
 
-            if (!confirmed)
+            // A superseded attempt's result means nothing; stand down rather than record a
+            // failure against an engine that was simply interrupted.
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (confirmed)
+            {
+                _watchdog.NotifyUserIntentionToPlay();
+            }
+            else
             {
                 LogService.Warn("RadioPlayerService",
                     $"Playback did not start within {PlaybackConfirmationTimeout.TotalSeconds:F0}s of Play() " +
@@ -1709,20 +1736,19 @@ public sealed partial class RadioPlayerService : IDisposable
     /// <summary>
     /// How long to wait for a backend to actually report playing after Play() is called,
     /// before treating the attempt as failed. Scales with the configured buffer so a large
-    /// buffer setting doesn't get reported as a failure while it is still filling.
+    /// buffer setting doesn't get reported as a failure while it is still filling, and with
+    /// LibVLC's network cache, which LibVLC fills before it reports playing.
     /// </summary>
-    private TimeSpan PlaybackConfirmationTimeout
-    {
-        get
-        {
-            TimeSpan scaled = RequiredBufferDuration + RequiredBufferDuration;
-            return scaled > MinPlaybackConfirmationTimeout ? scaled : MinPlaybackConfirmationTimeout;
-        }
-    }
+    private TimeSpan PlaybackConfirmationTimeout =>
+        PlaybackConfirmationPolicy.GetTimeout(
+            RequiredBufferDuration,
+            ActivePlaybackBackend,
+            _libVlcBackend?.EffectiveNetworkCachingMs ?? 0);
 
     /// <summary>
     /// Polls the active backend until it reports playing, or the timeout elapses.
     /// Mirrors the polling shape of <see cref="PlaybackEngineSelector.WaitForNativeOpenAsync"/>.
+    /// Ends early, returning false, when the backend reports a failure to the current attempt.
     /// </summary>
     /// <returns>True if the backend reported playing before the timeout.</returns>
     private async Task<bool> WaitForPlaybackConfirmedAsync(TimeSpan timeout, CancellationToken cancellationToken)
@@ -1752,6 +1778,15 @@ public sealed partial class RadioPlayerService : IDisposable
                 return false;
             }
 
+            // The engine has already said it cannot play this stream: waiting out the rest of
+            // the deadline would only delay the switch or the error message.
+            if (TryTakePendingBackendFailure(out string? failure))
+            {
+                LogService.Warn(AttemptLog,
+                    $"{ActivePlaybackBackend} reported a failure during confirmation ({failure}); not waiting out the deadline");
+                return false;
+            }
+
             try
             {
                 await Task.Delay(pollIntervalMs, cancellationToken);
@@ -1760,6 +1795,22 @@ public sealed partial class RadioPlayerService : IDisposable
             {
                 return false;
             }
+        }
+
+        // One last look. The loop can sleep past the moment the engine started playing:
+        // LibVLC was declared stalled 126ms after it had reached Playing, and the switch
+        // that followed tore down a working stream.
+        try
+        {
+            if (!cancellationToken.IsCancellationRequested && ActiveBackend.IsPlaying)
+            {
+                Debug.WriteLine("[RadioPlayerService] Playback confirmed at the deadline");
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[RadioPlayerService] Error probing playback state at the deadline: {ex.Message}");
         }
 
         return false;
@@ -1955,9 +2006,34 @@ public sealed partial class RadioPlayerService : IDisposable
     /// </summary>
     private void HandleBackendFailure(PlaybackFailureEventArgs e)
     {
+        // Backends raise this on their own threads, and LibVLC can deadlock if its media is
+        // stopped or replaced from inside its own event callback. Decide on the UI thread,
+        // where every playback attempt starts and ends.
+        TryEnqueueOnUi(() => HandleBackendFailureOnUi(e));
+    }
+
+    private void HandleBackendFailureOnUi(PlaybackFailureEventArgs e)
+    {
+        // A failure from the engine we already switched away from describes a pipeline that
+        // no longer exists. Acting on it switched engines a second time, back to this one.
+        if (e.Backend != ActivePlaybackBackend)
+        {
+            LogService.Info(AttemptLog,
+                $"Stale event ignored: {e.Backend} failure arrived while {ActivePlaybackBackend} is the active engine ({e.Message})");
+            return;
+        }
+
         if (_hasReportedPlaybackFailure)
         {
             Debug.WriteLine("[RadioPlayerService] Ignoring backend failure - already reported for this attempt");
+            return;
+        }
+
+        PlaybackAttemptPhase phase = _attempts.Phase;
+        if (phase is PlaybackAttemptPhase.Idle or PlaybackAttemptPhase.Failed)
+        {
+            LogService.Info(AttemptLog,
+                $"Stale event ignored: {e.Backend} failure while playback is {phase} ({e.Message})");
             return;
         }
 
@@ -1971,6 +2047,18 @@ public sealed partial class RadioPlayerService : IDisposable
             $"Backend failure #{_consecutivePlaybackFailures} ({e.Backend}): {e.Message} " +
             $"[canFallback={canFallback}, tooManyAttempts={tooManyAttempts}, {DescribeActiveBackendState()}]");
 
+        if (phase == PlaybackAttemptPhase.Starting)
+        {
+            // An attempt is in flight and owns the pipeline. Hand it the failure: its
+            // confirmation wait ends at once and it decides whether to switch engines. Starting a
+            // fallback from here as well is how two engine switches used to race each other.
+            // The attempt records the failure in the engine memory when it gives up on this engine.
+            _pendingBackendFailure = new PendingBackendFailure(_attempts.Generation, e.Backend, e.Message);
+            LogService.Info(AttemptLog,
+                $"Handing the {e.Backend} failure to attempt #{_attempts.Generation} ({_attempts.Owner})");
+            return;
+        }
+
         // Teach the engine memory which engine this stream fails on, so the next play
         // starts with the other one instead of rediscovering the failure.
         if (!string.IsNullOrWhiteSpace(_streamUrl))
@@ -1978,9 +2066,20 @@ public sealed partial class RadioPlayerService : IDisposable
             _playbackEngineSelector.RecordBackendFailure(_streamUrl, e.Backend);
         }
 
+        // Active: playback was running and the engine failed underneath it, with nothing in flight.
+        if (!tooManyAttempts && !canFallback &&
+            _activeSourceKind == AudioSourceKind.Radio && _watchdog.IsEnabled)
+        {
+            // No other engine to try. The watchdog's ladder retries the same engine, and enters
+            // the failed state (with a message) if that runs out.
+            LogService.Info(AttemptLog,
+                $"{e.Backend} failed under active playback with no other engine to try; leaving recovery to the watchdog");
+            return;
+        }
+
         if (tooManyAttempts || !canFallback)
         {
-            SetManualBuffering(false);
+            EnterFailedState(null, e.Message);
             _ = ReportPlaybackFailureWithDiagnosisAsync(e.Message, tooManyAttempts);
             return;
         }
@@ -2011,6 +2110,11 @@ public sealed partial class RadioPlayerService : IDisposable
             {
                 LogService.Info("RadioPlayerService",
                     $"SetManualBuffering: suppressed BufferingStateChanged(true) - _isUserPaused is set (effectiveIsBuffering={effectiveIsBuffering})");
+                return;
+            }
+
+            if (SuppressBufferingAfterFailure(effectiveIsBuffering, "SetManualBuffering"))
+            {
                 return;
             }
 
