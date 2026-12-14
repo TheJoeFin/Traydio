@@ -1233,8 +1233,10 @@ public sealed partial class RadioPlayerService : IDisposable
             // Note _hasPlayedOnce must NOT gate this: a watchdog recovery clears the
             // source without changing the URL, so _hasPlayedOnce stays true while the
             // source is gone. Gating on it there left us calling Play() on a null source.
+            // HasSource rather than the player's own Media: a cleared LibVLC stream can still
+            // be attached to the player for the second it takes to close in the background.
             bool hasSource = _nativeBackend.CurrentPlaybackItem is not null ||
-                             (_libVlcBackend?.VlcMediaPlayer.Media is not null);
+                             _libVlcBackend?.HasSource == true;
             bool needsRecreation = !hasSource || _wasExternalPause;
 
             if (needsRecreation)
@@ -1564,7 +1566,7 @@ public sealed partial class RadioPlayerService : IDisposable
             // See PlayWithBufferInternalAsync: _hasPlayedOnce must not gate this. The
             // watchdog recovery path clears the source while leaving _hasPlayedOnce true.
             bool hasSource = _nativeBackend.CurrentPlaybackItem is not null ||
-                             (_libVlcBackend?.VlcMediaPlayer.Media is not null);
+                             _libVlcBackend?.HasSource == true;
             bool needsRecreation = !hasSource || _wasExternalPause;
 
             if (needsRecreation)

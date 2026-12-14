@@ -25,6 +25,27 @@ public sealed partial class LibVlcPlaybackBackend : IPlaybackBackend
     private Task _eventChain = Task.CompletedTask;
     private bool _isDisposed;
 
+    // Streams close on this queue rather than on the caller's thread: see ClearSource.
+    private readonly SerialWorkQueue _closeQueue = new(ex =>
+        LogService.Warn("LibVlcPlaybackBackend", $"Closing the previous stream failed: {ex.Message}"));
+
+    // Guards _currentMedia and _sourceGeneration together. The generation moves on every
+    // ClearSource, so a prepare that waited for a close can tell whether anything cleared the
+    // source while it waited.
+    private readonly object _sourceLock = new();
+    private long _sourceGeneration;
+
+    // Set on the close queue's thread while CloseSource stops a stream. LibVLC detaches a
+    // stream's own event callbacks before it stops it, and raises what the stop itself causes
+    // (Stopped) synchronously on the thread that called it, so anything raised on this thread
+    // meanwhile is about the stream being closed. When the close ran inside the pause, those
+    // events were harmless; now it runs a moment later, and they would land in the middle of
+    // the next attempt, cutting off its radio static or reporting it as stopped. Thread-static
+    // rather than read under _sourceLock: the raw handlers run on LibVLC's threads and must not
+    // take a lock that PrepareAsync holds across a libvlc call.
+    [ThreadStatic]
+    private static bool t_isClosingSource;
+
     public LibVlcPlaybackBackend(LibVLC libVlc, LibVlcLogCapture? logCapture = null)
     {
         _libVlc = libVlc;
@@ -67,19 +88,62 @@ public sealed partial class LibVlcPlaybackBackend : IPlaybackBackend
     // The event tells us the new state, so it is carried across to the dispatch rather than
     // re-read from the player there: by the time a queued Playing is delivered the player may
     // already have failed, and reporting that back would flip the UI to the wrong state.
-    private void OnPlayerPlaying(object? sender, EventArgs e) => RaiseStateChanged(isPlaying: true);
+    private void OnPlayerPlaying(object? sender, EventArgs e)
+    {
+        if (RaisedByClose("Playing"))
+        {
+            return;
+        }
 
-    private void OnPlayerStopped(object? sender, EventArgs e) => RaiseStateChanged(isPlaying: false);
+        RaiseStateChanged(isPlaying: true);
+    }
+
+    private void OnPlayerStopped(object? sender, EventArgs e)
+    {
+        if (RaisedByClose("Stopped"))
+        {
+            return;
+        }
+
+        RaiseStateChanged(isPlaying: false);
+    }
+
+    /// <summary>
+    /// True when the event comes from <see cref="CloseSource"/> stopping a stream we have
+    /// already let go of (see <see cref="t_isClosingSource"/>), and should be dropped.
+    /// </summary>
+    private static bool RaisedByClose(string eventName)
+    {
+        if (!t_isClosingSource)
+        {
+            return false;
+        }
+
+        LogService.Info("LibVlcPlaybackBackend", $"Ignored {eventName} raised by closing the previous stream");
+        return true;
+    }
 
     // Kept separate from OnPlayerStopped: that one must keep mapping EndReached onto
     // PlaybackStateChanged(false) for radio (a dropped stream reads as "stopped"), while this
     // is the one genuinely new signal - "the item finished on its own" - that local music's
     // auto-advance needs and nothing else here provides.
-    private void OnPlayerEndReached(object? sender, EventArgs e) =>
+    private void OnPlayerEndReached(object? sender, EventArgs e)
+    {
+        if (RaisedByClose("EndReached"))
+        {
+            return;
+        }
+
         RaiseOffVlcThread(() => PlaybackEnded?.Invoke(this, EventArgs.Empty));
+    }
 
     private void OnPlayerBuffering(object? sender, MediaPlayerBufferingEventArgs e)
     {
+        if (RaisedByClose("Buffering"))
+        {
+            return;
+        }
+
         // Cache genuinely dips below 100 under ordinary network jitter for a live stream even
         // while audio keeps playing smoothly from what is already buffered - LibVLC reports the
         // read-ahead fill level here, not whether anything audible is actually stalling. A cache
@@ -103,6 +167,12 @@ public sealed partial class LibVlcPlaybackBackend : IPlaybackBackend
 
     private void OnPlayerEncounteredError(object? sender, EventArgs e)
     {
+        // An error from the stream being closed would be handed to the next attempt as its own.
+        if (RaisedByClose("EncounteredError"))
+        {
+            return;
+        }
+
         // Read the reason here, while the capture still describes this attempt: the fallback
         // that follows re-prepares a backend and resets it. Everything that touches the media
         // player itself waits until the dispatch has left LibVLC's thread.
@@ -240,14 +310,19 @@ public sealed partial class LibVlcPlaybackBackend : IPlaybackBackend
 
         _mediaPlayer = CreateMediaPlayer();
 
-        try
+        // Behind its close on the queue: disposing a player while it is still stopping would
+        // pull it out from under LibVLC.
+        _closeQueue.Enqueue(() =>
         {
-            old.Dispose();
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"[LibVlcPlaybackBackend] Error disposing recycled player: {ex.Message}");
-        }
+            try
+            {
+                old.Dispose();
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[LibVlcPlaybackBackend] Error disposing recycled player: {ex.Message}");
+            }
+        });
     }
 
     /// <summary>
@@ -302,16 +377,36 @@ public sealed partial class LibVlcPlaybackBackend : IPlaybackBackend
 
     public VlcMediaPlayer VlcMediaPlayer => _mediaPlayer;
 
-    public bool IsPlaying => _mediaPlayer.IsPlaying;
+    /// <summary>
+    /// True while a stream is loaded. It turns false as soon as <see cref="ClearSource"/> is
+    /// called, while the player itself can hold the old stream for the second or so it takes to
+    /// close, so ask this rather than the player's own <c>Media</c>.
+    /// </summary>
+    public bool HasSource
+    {
+        get
+        {
+            lock (_sourceLock)
+            {
+                return _currentMedia is not null;
+            }
+        }
+    }
+
+    // A stream still closing in the background isn't ours any more. Reporting it as playing
+    // would look like playback had survived the clear.
+    public bool IsPlaying => HasSource && _mediaPlayer.IsPlaying;
 
     public bool IsBuffering => _isBuffering;
 
     public double BufferingProgress => _isBuffering ? 0.5 : 1.0;
 
-    public TimeSpan Position => TimeSpan.FromMilliseconds(_mediaPlayer.Time);
+    // Both read through LibVLC's input lock, which a close holds for as long as it runs, so
+    // they aren't asked while there is no stream of ours to describe.
+    public TimeSpan Position => HasSource ? TimeSpan.FromMilliseconds(_mediaPlayer.Time) : TimeSpan.Zero;
 
     public TimeSpan? Duration =>
-        _mediaPlayer.Length > 0 ? TimeSpan.FromMilliseconds(_mediaPlayer.Length) : null;
+        HasSource && _mediaPlayer.Length > 0 ? TimeSpan.FromMilliseconds(_mediaPlayer.Length) : null;
 
     public event EventHandler<bool>? PlaybackStateChanged;
     public event EventHandler<RendererItem>? RendererPlaybackStarted;
@@ -324,38 +419,79 @@ public sealed partial class LibVlcPlaybackBackend : IPlaybackBackend
     // volume is a fraction where 1.0 == 100%; LibVLC accepts 0-200 (200% = amplified).
     public void SetVolume(double volume) => _mediaPlayer.Volume = (int)Math.Clamp(volume * 100, 0, 200);
 
-    public Task<PlaybackPrepareResult> PrepareAsync(string streamUrl, CancellationToken cancellationToken = default)
+    /// <exception cref="OperationCanceledException">
+    /// The source was cleared again (a pause, a newer prepare, an engine switch) while this
+    /// prepare waited for the previous stream to close, or the token was cancelled. Whatever
+    /// cleared it owns the player now.
+    /// </exception>
+    public async Task<PlaybackPrepareResult> PrepareAsync(string streamUrl, CancellationToken cancellationToken = default)
     {
         ClearSource();
 
-        // Start each attempt from a clean log so a failure is explained by this attempt
-        // rather than by whatever the previous station left behind.
-        _logCapture?.Reset();
-        _currentStreamUrl = streamUrl;
+        long generation;
+        lock (_sourceLock)
+        {
+            generation = _sourceGeneration;
+        }
+
+        // The previous stream may still be closing (see ClearSource), and LibVLC can't open
+        // another on this player until it has. Awaiting it keeps the caller, usually the UI
+        // thread, free in the meantime.
+        Task closing = _closeQueue.Idle;
+        if (!closing.IsCompleted)
+        {
+            Stopwatch waited = Stopwatch.StartNew();
+            await closing;
+            LogService.Info("LibVlcPlaybackBackend",
+                $"Waited {waited.ElapsedMilliseconds}ms for the previous stream to close");
+        }
 
         try
         {
-            _currentMedia = new Media(_libVlc, streamUrl, FromType.FromLocation);
-            _currentMedia.AddOption($":network-caching={EffectiveNetworkCachingMs}");
+            lock (_sourceLock)
+            {
+                if (generation != _sourceGeneration || cancellationToken.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException(
+                        "The LibVLC source was cleared again while this prepare waited for the previous stream to close.",
+                        cancellationToken);
+                }
 
-            // Shoutcast/Icecast servers drop long-lived connections routinely. Without
-            // reconnect, LibVLC treats the drop as end-of-stream and stops instead of
-            // resuming, which the watchdog then has to recover from.
-            _currentMedia.AddOption(":http-reconnect");
+                // Start each attempt from a clean log so a failure is explained by this attempt
+                // rather than by whatever the previous station left behind. After the wait, so
+                // the old stream's closing lines aren't counted against this one.
+                _logCapture?.Reset();
+                _currentStreamUrl = streamUrl;
 
-            _mediaPlayer.Media = _currentMedia;
+                _currentMedia = new Media(_libVlc, streamUrl, FromType.FromLocation);
+                _currentMedia.AddOption($":network-caching={EffectiveNetworkCachingMs}");
+
+                // Shoutcast/Icecast servers drop long-lived connections routinely. Without
+                // reconnect, LibVLC treats the drop as end-of-stream and stops instead of
+                // resuming, which the watchdog then has to recover from.
+                _currentMedia.AddOption(":http-reconnect");
+
+                // Quick: the close above has finished, so the player has nothing to stop.
+                _mediaPlayer.Media = _currentMedia;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            LogService.Info("LibVlcPlaybackBackend",
+                $"Prepare for {LogService.Redact(streamUrl)} superseded while the previous stream closed; standing down");
+            throw;
         }
         catch (Exception ex)
         {
             string error = $"LibVLC could not open the stream: {ex.Message}";
             LogService.Error("LibVlcPlaybackBackend", $"Prepare failed for {LogService.Redact(streamUrl)}", ex);
-            return Task.FromResult(PlaybackPrepareResult.Failed(PlaybackBackendKind.LibVlc, error));
+            return PlaybackPrepareResult.Failed(PlaybackBackendKind.LibVlc, error);
         }
 
         LogService.Info("LibVlcPlaybackBackend",
             $"Prepared {LogService.Redact(streamUrl)} (networkCaching={EffectiveNetworkCachingMs}ms)");
         Debug.WriteLine($"[LibVlcPlaybackBackend] Prepared source for {streamUrl}");
-        return Task.FromResult(PlaybackPrepareResult.Succeeded(PlaybackBackendKind.LibVlc));
+        return PlaybackPrepareResult.Succeeded(PlaybackBackendKind.LibVlc);
     }
 
     public void Play()
@@ -376,21 +512,89 @@ public sealed partial class LibVlcPlaybackBackend : IPlaybackBackend
         }
     }
 
-    public void Pause() => _mediaPlayer.Pause();
-
-    public void Seek(TimeSpan position) => _mediaPlayer.Time = (long)position.TotalMilliseconds;
-
-    public void ClearSource()
+    public void Pause()
     {
-        if (_mediaPlayer.IsPlaying)
+        // Nothing of ours to pause. Pausing a player whose old stream is still closing would
+        // wait on that close, on the caller's thread.
+        if (!HasSource)
         {
-            _mediaPlayer.Stop();
+            return;
         }
 
-        _mediaPlayer.Media = null;
-        _currentMedia?.Dispose();
-        _currentMedia = null;
-        _isBuffering = false;
+        _mediaPlayer.Pause();
+    }
+
+    public void Seek(TimeSpan position)
+    {
+        // Same reason as Pause: nothing to seek, and the old stream's close would block it.
+        if (!HasSource)
+        {
+            return;
+        }
+
+        _mediaPlayer.Time = (long)position.TotalMilliseconds;
+    }
+
+    /// <summary>
+    /// Drops the current stream and returns at once; the stream itself closes in the
+    /// background.
+    /// <para>
+    /// LibVLC's stop (and replacing a player's media, which stops it too) blocks until the
+    /// player's network thread has exited: 0.8–1s per pause on a live stream. The pause path,
+    /// engine switches and failure handling call this from the UI thread, so the whole window
+    /// froze for that second every time. The close is queued instead, and
+    /// <see cref="PrepareAsync"/> waits for it, without blocking its caller, before opening the
+    /// next stream on the same player.
+    /// </para>
+    /// </summary>
+    public void ClearSource()
+    {
+        Media? media;
+        lock (_sourceLock)
+        {
+            _sourceGeneration++;
+            media = _currentMedia;
+            _currentMedia = null;
+            _isBuffering = false;
+        }
+
+        if (media is null)
+        {
+            return;
+        }
+
+        Media closing = media;
+        VlcMediaPlayer player = _mediaPlayer;
+        _closeQueue.Enqueue(() => CloseSource(player, closing));
+    }
+
+    /// <summary>
+    /// The blocking half of <see cref="ClearSource"/>, run on the close queue. The same steps
+    /// that used to run on the caller's thread, so LibVLC raises the same events as before.
+    /// </summary>
+    private static void CloseSource(VlcMediaPlayer player, Media media)
+    {
+        Stopwatch stopwatch = Stopwatch.StartNew();
+
+        t_isClosingSource = true;
+        try
+        {
+            if (player.IsPlaying)
+            {
+                player.Stop();
+            }
+
+            player.Media = null;
+        }
+        finally
+        {
+            t_isClosingSource = false;
+        }
+
+        media.Dispose();
+
+        LogService.Info("LibVlcPlaybackBackend",
+            $"Closed the previous stream in {stopwatch.ElapsedMilliseconds}ms (off the UI thread)");
     }
 
     public void Dispose()
@@ -400,8 +604,16 @@ public sealed partial class LibVlcPlaybackBackend : IPlaybackBackend
             _isDisposed = true;
         }
 
+        VlcMediaPlayer player = _mediaPlayer;
         ClearSource();
-        DetachMediaPlayer(_mediaPlayer);
-        _mediaPlayer.Dispose();
+        DetachMediaPlayer(player);
+        _closeQueue.Enqueue(player.Dispose);
+
+        // Shutting down, so there is nothing left to keep responsive: let the close finish
+        // rather than exit with LibVLC mid-stop. Bounded, so a stuck stream can't hold up the exit.
+        if (!_closeQueue.WaitIdle(TimeSpan.FromSeconds(3)))
+        {
+            LogService.Warn("LibVlcPlaybackBackend", "The last stream was still closing at shutdown");
+        }
     }
 }
