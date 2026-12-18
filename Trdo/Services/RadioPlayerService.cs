@@ -1135,15 +1135,27 @@ public sealed partial class RadioPlayerService : IDisposable
                 break;
         }
 
-        // Don't attempt to open a stream when the machine is offline - it would just
-        // spin through prepare/fallback and fail. Tell the user instead.
-        if (_activeSourceKind is AudioSourceKind.Radio && !NetworkStatusService.IsInternetAvailable())
+        // Don't attempt to open a stream when the machine is certainly offline - it would just
+        // spin through prepare/fallback and fail. Tell the user instead. Only "no adapter is
+        // connected" counts as certain: Windows' "no internet" opinion is wrong on some working
+        // connections, and refusing on it told those users they were offline (see
+        // NetworkStatusService). If they really are offline, the attempt fails and the stream
+        // diagnosis says so.
+        if (_activeSourceKind is AudioSourceKind.Radio && NetworkStatusService.IsDefinitelyOffline())
         {
-            LogService.Warn("RadioPlayerService", "No internet connection; aborting play attempt");
-            Debug.WriteLine("[RadioPlayerService] No network available, aborting play attempt");
-            ReportPlaybackFailure();
+            LogService.Warn("RadioPlayerService", "No network adapter connected; aborting play attempt");
+            Debug.WriteLine("[RadioPlayerService] No network adapter connected, aborting play attempt");
+            ReportPlaybackFailure(NoNetworkMessage);
             Debug.WriteLine($"=== Play END (no network) ===");
             return;
+        }
+
+        if (_activeSourceKind is AudioSourceKind.Radio)
+        {
+            // Asked only so the log records Windows' opinion when it changes; it decides
+            // nothing here. A "no internet" entry followed by playback is the signature of
+            // Windows misjudging a working connection.
+            _ = NetworkStatusService.WindowsReportsInternetAccess();
         }
 
         // Supersedes any in-flight attempt (still buffering, a watchdog retry, an engine
@@ -1935,7 +1947,14 @@ public sealed partial class RadioPlayerService : IDisposable
     /// </summary>
     private static string BuildPlaybackFailureMessage(string? detail, bool tooManyAttempts)
     {
-        if (!NetworkStatusService.IsInternetAvailable())
+        // The no-network message arrives as the detail when Play() refused or the stream
+        // diagnosis concluded it, and it stands on its own. Otherwise only certainly being
+        // offline outranks the detail. Windows' "no internet" opinion does not: it is wrong on
+        // some working connections, and the detail usually comes from actually probing the
+        // station, which is better evidence (DiagnoseStreamFailureAsync consults Windows only
+        // once that probe has failed to reach the server).
+        if (string.Equals(detail, NoNetworkMessage, StringComparison.Ordinal) ||
+            NetworkStatusService.IsDefinitelyOffline())
         {
             return NoNetworkMessage;
         }

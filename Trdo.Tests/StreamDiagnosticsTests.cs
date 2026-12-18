@@ -90,6 +90,7 @@ public sealed class StreamDiagnosticsTests
 
         Assert.AreEqual(StreamProbeResult.Reachable, diagnosis.Result);
         Assert.IsTrue(diagnosis.ServerLooksHealthy);
+        Assert.IsFalse(diagnosis.ServerNotReached);
         Assert.AreEqual("Riverwest Radio", diagnosis.StationName);
         StringAssert.Contains(diagnosis.Detail, "icy-name=Riverwest Radio");
     }
@@ -221,6 +222,7 @@ public sealed class StreamDiagnosticsTests
 
         Assert.AreEqual(StreamProbeResult.Unresolvable, diagnosis.Result);
         StringAssert.Contains(diagnosis.Summary, "couldn't be found");
+        Assert.IsTrue(diagnosis.ServerNotReached);
     }
 
     [TestMethod]
@@ -231,6 +233,9 @@ public sealed class StreamDiagnosticsTests
 
         Assert.AreEqual(StreamProbeResult.ConnectionRefused, diagnosis.Result);
         StringAssert.Contains(diagnosis.Summary, "offline");
+
+        // A refusal is an answer from the server, so this machine's connection is fine.
+        Assert.IsFalse(diagnosis.ServerNotReached);
     }
 
     [TestMethod]
@@ -240,6 +245,7 @@ public sealed class StreamDiagnosticsTests
             new HttpRequestException("unreachable", new SocketException((int)SocketError.HostUnreachable)));
 
         Assert.AreEqual(StreamProbeResult.Timeout, diagnosis.Result);
+        Assert.IsTrue(diagnosis.ServerNotReached);
     }
 
     [TestMethod]

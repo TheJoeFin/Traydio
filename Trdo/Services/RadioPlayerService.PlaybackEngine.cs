@@ -505,6 +505,16 @@ public sealed partial class RadioPlayerService
                 $"libVlcAvailable={_playbackEngineSelector.IsLibVlcAvailable}, " +
                 $"lastActive={ActivePlaybackBackend}");
 
+            // The probe got no answer from the server. If Windows also believes there is no
+            // internet, the connection is a likelier culprit than the station. Windows' opinion
+            // alone is not enough to say so (see NetworkStatusService), but here a real failure
+            // backs it up.
+            if (diagnosis.ServerNotReached && !NetworkStatusService.WindowsReportsInternetAccess())
+            {
+                LogService.Info("StreamDiagnostics", "Server not reached and Windows reports no internet; reporting no connection");
+                return NoNetworkMessage;
+            }
+
             if (diagnosis.Result == StreamProbeResult.PlaylistFile && diagnosis.PlaylistEntryUrl is not null)
             {
                 string format = LocalizationService.GetString(
