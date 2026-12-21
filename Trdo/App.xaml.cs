@@ -435,6 +435,7 @@ public partial class App : Application
         }
 
         _uiDispatcherQueue = DispatcherQueue.GetForCurrentThread();
+        SubscribeToSessionEnding();
         _audioSessionGrouping = new AudioSessionGroupingService();
         InitializeTrayIcon();
         await UpdateTrayIconAsync();
@@ -1217,6 +1218,56 @@ public partial class App : Application
 
     private bool _isShuttingDown;
 
+    /// <summary>How long the session-ending handler holds Windows back while the UI thread tears down.</summary>
+    private static readonly TimeSpan SessionEndingTeardownTimeout = TimeSpan.FromSeconds(3);
+
+    private void SubscribeToSessionEnding()
+    {
+        try
+        {
+            Microsoft.Win32.SystemEvents.SessionEnding += OnSessionEnding;
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[App] Failed to subscribe to SessionEnding: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Windows is shutting down, restarting or logging off. Quitting only ever happened through
+    /// the Quit button, so an in-flight play attempt, the sleep timer or an animation tick could
+    /// still be running when the session was torn down underneath them, and that is what shows up
+    /// as a hang report. Runs on the SystemEvents thread, not the UI thread.
+    /// </summary>
+    private void OnSessionEnding(object sender, Microsoft.Win32.SessionEndingEventArgs e)
+    {
+        // First, and from this thread: every timer Tick checks the flag and stops itself, so
+        // nothing new starts while the UI thread gets round to the teardown below.
+        AppLifetime.BeginShutdown();
+
+        DispatcherQueue? queue = _uiDispatcherQueue;
+        if (queue is null)
+            return;
+
+        using var done = new ManualResetEventSlim(false);
+        bool queued = queue.TryEnqueue(() =>
+        {
+            try
+            {
+                ShutdownAndExit();
+            }
+            finally
+            {
+                done.Set();
+            }
+        });
+
+        // Windows ends the process shortly after this handler returns, so hold it for the
+        // teardown, but not indefinitely: a stuck UI thread must not block the shutdown.
+        if (queued)
+            done.Wait(SessionEndingTeardownTimeout);
+    }
+
     /// <summary>
     /// Tears down every long-lived service and native resource this app owns, then exits.
     /// </summary>
@@ -1247,6 +1298,7 @@ public partial class App : Application
         {
             _uiSettings.ColorValuesChanged -= OnColorValuesChanged;
             SettingsService.SongChangePopupEnabledChanged -= OnSongChangePopupEnabledChanged;
+            Microsoft.Win32.SystemEvents.SessionEnding -= OnSessionEnding;
 
             // Timers nothing else stops on quit. The flag above is the backstop for these and
             // for the ones that can be restarted during the teardown below; this is the stop.
