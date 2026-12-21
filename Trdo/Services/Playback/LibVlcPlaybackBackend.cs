@@ -589,9 +589,10 @@ public sealed partial class LibVlcPlaybackBackend : IPlaybackBackend
         finally
         {
             t_isClosingSource = false;
-        }
 
-        media.Dispose();
+            // Even if the stop threw: the media is ours and nothing else will release it.
+            media.Dispose();
+        }
 
         LogService.Info("LibVlcPlaybackBackend",
             $"Closed the previous stream in {stopwatch.ElapsedMilliseconds}ms (off the UI thread)");
