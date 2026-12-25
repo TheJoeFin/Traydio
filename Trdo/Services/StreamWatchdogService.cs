@@ -36,7 +36,6 @@ public sealed partial class StreamWatchdogService : IDisposable
     // thread, and read across all three. GiveUp relies on the policy's give-up flag being visible
     // before the cleared intent is.
     private volatile bool _userIntendedPlayback;
-    private DateTime _lastStateCheck;
     private int _consecutiveFailures;
     private TimeSpan _lastPosition;
     private DateTime _lastPositionChangeTime;
@@ -236,7 +235,6 @@ public sealed partial class StreamWatchdogService : IDisposable
     {
         _playerService = playerService ?? throw new ArgumentNullException(nameof(playerService));
         _uiQueue = DispatcherQueue.GetForCurrentThread();
-        _lastStateCheck = DateTime.UtcNow;
         _userIntendedPlayback = false;
         _lastPosition = TimeSpan.Zero;
         _lastPositionChangeTime = DateTime.UtcNow;
@@ -381,6 +379,18 @@ public sealed partial class StreamWatchdogService : IDisposable
     }
 
     /// <summary>
+    /// Playback failed and the user has been told. Stop watching until the next play: there is
+    /// nothing left to recover, and the silence monitor would only detect the same silence again.
+    /// </summary>
+    public void NotifyPlaybackFailed()
+    {
+        _userIntendedPlayback = false;
+        _consecutiveFailures = 0;
+        StopSilenceMonitor();
+        LogService.Info("Watchdog", "Playback failed and was reported; recovery and silence monitoring off until the next play");
+    }
+
+    /// <summary>
     /// Starts monitoring the stream.
     /// </summary>
     public void Start()
@@ -450,6 +460,7 @@ public sealed partial class StreamWatchdogService : IDisposable
             bool isCastingToSonos = false;
             TimeSpan currentPosition = TimeSpan.Zero;
             double currentBufferingProgress = 0;
+            PlaybackAttemptPhase attemptPhase = PlaybackAttemptPhase.Idle;
 
             // Get current state on UI thread
             await RunOnUiThreadAsync(() =>
@@ -461,6 +472,7 @@ public sealed partial class StreamWatchdogService : IDisposable
                     isCastingToSonos = _playerService.IsCastingToSonos;
                     currentPosition = _playerService.Position;
                     currentBufferingProgress = _playerService.BufferingProgress;
+                    attemptPhase = _playerService.AttemptPhase;
                 }
                 catch
                 {
@@ -475,32 +487,34 @@ public sealed partial class StreamWatchdogService : IDisposable
                 // white noise. The NAudio silence monitor (started by
                 // NotifyUserIntentionToPlay) is still the right thing watching its actual audio
                 // output, so this only skips the stream-recovery ladder, not that.
-                _lastStateCheck = DateTime.UtcNow;
                 return;
             }
 
-            // If stream is not playing, handle it as before
             if (!isPlaying)
             {
-                // Only attempt recovery if user intended to have it playing
-                if (!_userIntendedPlayback)
+                // The player's attempt phase decides, not this watchdog's own bookkeeping. It
+                // used to compare against the time of its last poll, which was not updated while
+                // playback was unwanted. The first poll after the user pressed play then looked
+                // overdue and fired a retry while the user's own attempt was still connecting.
+                WatchdogVerdict verdict = WatchdogRecoveryDecision.ForHealthCheck(isPlaying, attemptPhase);
+                switch (verdict)
                 {
-                    // User intentionally stopped/paused - don't attempt recovery
-                    return;
+                    case WatchdogVerdict.Recover:
+                        _consecutiveFailures++;
+                        LogService.Info("Watchdog",
+                            $"Stream not playing with no attempt in flight; starting recovery (poll {_consecutiveFailures})");
+                        await AttemptRecoveryAsync(RecoveryTrigger.NotPlaying, cancellationToken);
+                        break;
+
+                    case WatchdogVerdict.AttemptInFlight:
+                        LogService.Info("Watchdog", "Watchdog skipped: attempt in flight");
+                        break;
+
+                    default:
+                        // Not wanted (paused/stopped) or already failed and reported.
+                        break;
                 }
 
-                // Stream stopped unexpectedly - attempt recovery
-                TimeSpan timeSinceLastCheck = DateTime.UtcNow - _lastStateCheck;
-
-                // Only attempt recovery if enough time has passed
-                if (timeSinceLastCheck > _checkInterval)
-                {
-                    _consecutiveFailures++;
-                    Debug.WriteLine($"[Watchdog] Stream stopped unexpectedly. Attempt {_consecutiveFailures}");
-                    await AttemptRecoveryAsync(cancellationToken);
-                }
-
-                _lastStateCheck = DateTime.UtcNow;
                 return;
             }
 
@@ -539,8 +553,6 @@ public sealed partial class StreamWatchdogService : IDisposable
                 TimeSpan stalledDuration = DateTime.UtcNow - _lastPositionChangeTime;
                 Debug.WriteLine($"[Watchdog] Position unchanged for {stalledDuration.TotalSeconds:F1}s (NAudio silence monitor active)");
             }
-
-            _lastStateCheck = DateTime.UtcNow;
         }
         catch (Exception ex)
         {
@@ -550,9 +562,10 @@ public sealed partial class StreamWatchdogService : IDisposable
 
     /// <summary>
     /// Runs one rung of the recovery ladder. Guarded so the 5s health poll and the silence
-    /// monitor - both of which can trigger recovery - never recover concurrently.
+    /// monitor - both of which can trigger recovery - never recover concurrently, and run by
+    /// the player as a playback attempt, so a user pause or play supersedes it.
     /// </summary>
-    private async Task AttemptRecoveryAsync(CancellationToken cancellationToken)
+    private async Task AttemptRecoveryAsync(RecoveryTrigger trigger, CancellationToken cancellationToken)
     {
         // 0 -> 1 means we took the gate; anything else means a recovery is already running.
         if (Interlocked.CompareExchange(ref _recoveryGate, 1, 0) != 0)
@@ -566,6 +579,16 @@ public sealed partial class StreamWatchdogService : IDisposable
             if (_policy.HasGivenUp)
             {
                 Debug.WriteLine("[Watchdog] Policy has given up; not attempting further recovery");
+                return;
+            }
+
+            // Wait, then look again before acting or counting this against the ladder. The
+            // stream may have come back, the user may have paused, or a play may have started.
+            Debug.WriteLine($"[Watchdog] Waiting {_recoveryDelay.TotalMilliseconds}ms before recovery ({trigger})");
+            await Task.Delay(_recoveryDelay, cancellationToken);
+
+            if (!await IsRecoveryStillNeededAsync(trigger))
+            {
                 return;
             }
 
@@ -586,6 +609,11 @@ public sealed partial class StreamWatchdogService : IDisposable
                     StreamWatchdogStatus.Error);
                 _userIntendedPlayback = false;
                 StopSilenceMonitor();
+
+                // Giving up used to stop only the watchdog, leaving the player buffering (and
+                // radio static playing) indefinitely. The player's failed state closes the
+                // stream, stops the static and tells the user.
+                _playerService.FailPlaybackAfterRecoveryGaveUp();
                 return;
             }
 
@@ -596,35 +624,25 @@ public sealed partial class StreamWatchdogService : IDisposable
                 return;
             }
 
-            // Wait a bit before attempting recovery
-            Debug.WriteLine($"[Watchdog] Waiting {_recoveryDelay.TotalMilliseconds}ms before recovery ({action})");
-            await Task.Delay(_recoveryDelay, cancellationToken);
+            RecoveryAttemptResult result = await _playerService.RunRecoveryAttemptAsync(action, cancellationToken);
 
-            if (cancellationToken.IsCancellationRequested)
-                return;
-
-            bool playbackStarted = action switch
-            {
-                RecoveryAction.SoftRetry => await SoftRecoverAsync(cancellationToken),
-                RecoveryAction.RebuildPipeline =>
-                    await _playerService.RebuildPlaybackPipelineAsync(recycleBackend: true, cancellationToken),
-                RecoveryAction.SwitchBackend =>
-                    await _playerService.SwitchBackendAndRebuildAsync(cancellationToken),
-                _ => false
-            };
-
-            if (playbackStarted)
+            if (result == RecoveryAttemptResult.Recovered)
             {
                 Debug.WriteLine($"[Watchdog] Stream recovery successful via {action}");
                 RaiseStatusChanged("Stream resumed with buffer", StreamWatchdogStatus.Recovering);
             }
-            else if (!cancellationToken.IsCancellationRequested)
+            else if (result == RecoveryAttemptResult.Failed && !cancellationToken.IsCancellationRequested)
             {
                 // The attempt genuinely failed to reach playback. Feed that back into the
                 // ladder so the next rung is reached, rather than silently dropping it.
                 LogService.Warn("Watchdog", $"Recovery action {action} did not reach playback");
                 _policy.RecordFailure();
                 RaiseStatusChanged($"Recovery via {action} did not restore playback", StreamWatchdogStatus.Error);
+            }
+            else
+            {
+                // Skipped or superseded by the user: not a failure of the stream.
+                Debug.WriteLine($"[Watchdog] Recovery action {action} skipped or superseded");
             }
         }
         catch (OperationCanceledException)
@@ -643,39 +661,34 @@ public sealed partial class StreamWatchdogService : IDisposable
     }
 
     /// <summary>
-    /// The gentlest rung: re-point the player at the same URL and play again. The player
-    /// re-prepares the source because <c>SetStreamUrl</c> clears it.
+    /// Re-reads the player after the recovery delay. Logs why a recovery is being dropped.
     /// </summary>
-    private async Task<bool> SoftRecoverAsync(CancellationToken cancellationToken)
+    private async Task<bool> IsRecoveryStillNeededAsync(RecoveryTrigger trigger)
     {
-        Exception? playbackException = null;
+        bool isPlaying = false;
+        PlaybackAttemptPhase phase = PlaybackAttemptPhase.Idle;
 
         await RunOnUiThreadAsync(() =>
         {
             try
             {
-                string? streamUrl = _playerService.StreamUrl;
-                if (!string.IsNullOrEmpty(streamUrl))
-                {
-                    _playerService.SetStreamUrl(streamUrl);
-                    Debug.WriteLine("[Watchdog] Stream URL set, starting buffered playback");
-                }
+                isPlaying = _playerService.IsPlaying;
+                phase = _playerService.AttemptPhase;
             }
-            catch (Exception ex)
+            catch
             {
-                playbackException = ex;
-                Debug.WriteLine($"[Watchdog] Failed to set stream URL: {ex.Message}");
+                // Player might be disposed or in invalid state; phase stays Idle, so no recovery.
             }
         });
 
-        if (playbackException != null)
+        if (WatchdogRecoveryDecision.IsStillNeeded(trigger, isPlaying, phase))
         {
-            RaiseStatusChanged($"Recovery failed: {playbackException.Message}", StreamWatchdogStatus.Error);
-            return false;
+            return true;
         }
 
-        Debug.WriteLine($"[Watchdog] Starting playback with buffer monitoring (required: {_playerService.RequiredBufferDuration.TotalMilliseconds}ms)");
-        return await _playerService.PlayWithBufferAsync(cancellationToken);
+        LogService.Info("Watchdog",
+            $"Watchdog skipped recovery ({trigger}): after the delay, isPlaying={isPlaying}, attempt phase={phase}");
+        return false;
     }
 
     /// <summary>
@@ -786,6 +799,29 @@ public sealed partial class StreamWatchdogService : IDisposable
                 return;
             }
 
+            // Silence while an attempt is connecting is that attempt's business. The finally
+            // below re-arms the monitor, so silence that outlasts the attempt is still caught.
+            PlaybackAttemptPhase phase = PlaybackAttemptPhase.Idle;
+            await RunOnUiThreadAsync(() =>
+            {
+                try
+                {
+                    phase = _playerService.AttemptPhase;
+                }
+                catch
+                {
+                    // Player might be disposed; phase stays Idle, so no recovery.
+                }
+            });
+
+            WatchdogVerdict verdict = WatchdogRecoveryDecision.ForSilence(phase);
+            if (verdict != WatchdogVerdict.Recover)
+            {
+                LogService.Info("Watchdog",
+                    $"Silence detected; watchdog skipped: {WatchdogRecoveryDecision.Describe(verdict)}");
+                return;
+            }
+
             Debug.WriteLine("[Watchdog] NAudio silence detected - attempting stream recovery");
 
             // The active engine's own state machine still thinks it is playing - nothing it
@@ -798,7 +834,7 @@ public sealed partial class StreamWatchdogService : IDisposable
             // AttemptRecoveryAsync owns the recovery gate, so a health-poll recovery
             // already in flight makes this a no-op rather than a competing attempt.
             CancellationToken token = _cts?.Token ?? CancellationToken.None;
-            await AttemptRecoveryAsync(token);
+            await AttemptRecoveryAsync(RecoveryTrigger.Silence, token);
         }
         catch (OperationCanceledException)
         {

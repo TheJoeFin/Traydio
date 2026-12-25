@@ -71,6 +71,13 @@ public sealed class StreamDiagnosis
     /// <summary>True when the server looks healthy, i.e. the fault lies with the player, not the stream.</summary>
     public bool ServerLooksHealthy => Result == StreamProbeResult.Reachable;
 
+    /// <summary>
+    /// True when the probe got no answer from the server at all: the host name did not
+    /// resolve, or nothing came back in time. Either can be this machine's connection
+    /// rather than the station.
+    /// </summary>
+    public bool ServerNotReached => Result is StreamProbeResult.Unresolvable or StreamProbeResult.Timeout;
+
     public override string ToString() => $"{Result}: {Detail}";
 }
 

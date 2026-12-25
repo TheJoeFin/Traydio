@@ -5,6 +5,15 @@ All notable changes to Traydio (formerly Trdo) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-12-20
+
+### Fixed
+- Pausing, switching stations and recovering from a failure no longer freeze the window for about a second on LibVLC. Closing a live stream blocks until LibVLC's network thread exits, and that used to happen on the UI thread. The close now runs in the background, and the next play waits for it without blocking anything. Events raised by a stream that is being closed are ignored, so they can no longer cut off the next attempt's radio static or report it as stopped
+- Playback attempts no longer overlap and undo each other (#174). Your Play, an engine fallback and the watchdog's recovery steps each used to prepare streams, switch engines and retry on their own timers. Each one is now a single playback attempt that supersedes the previous one, so a recovery can't start while you are still connecting, and a stale result can't touch a newer attempt. A Pause or Play pressed during recovery cancels it instead of counting as a failure
+- Playback is no longer refused because Windows thinks there is no internet. Windows decides this by contacting a Microsoft test server, so a DNS filter, firewall, proxy or a network it hasn't finished identifying could leave it saying "No internet" on a working connection, and every press of Play was rejected. Traydio now only refuses when no network adapter is connected at all (cable out, Wi-Fi off, airplane mode). Windows' opinion is used only to explain a failure after it happens
+- A stream that LibVLC needs more than five seconds to start is no longer declared stalled and switched to another engine a moment before it begins playing. The wait now allows for the connection time and the network cache
+- Traydio now shuts down cleanly when Windows shuts down, restarts or signs out. Before, only the Quit button tore things down, so a play attempt, the sleep timer or an animation could still be running as the session ended, which showed up as a hang report
+
 ## [2.0.0] - Unreleased
 
 ### Changed
@@ -33,7 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Scroll wheel over the tray icon: choose in Settings whether it changes the volume (5% a notch) or switches station, scrolling down for next and up for previous. Off by default, since while it is on Traydio takes scrolls over the icon from the taskbar. Switching waits for scrolling to pause before playing, so a quick flick through several stations lands on the last one instead of starting each
 - "Allow PC to sleep" setting so the computer can sleep on its normal schedule while radio is playing (#82)
 - "Native preferred" playback engine mode preserving the pre-2.0 native-first behavior
-- Network awareness: playback is not attempted when offline, and a station that fails because there is no internet connection now shows an in-app error (#102)
+- Network awareness: playback is not attempted when no network connection exists at all, and a station that fails because there is no internet connection now shows an in-app error (#102)
 - Clearer playback error messages when a stream fails to start — the underlying stream/source error is surfaced, and repeated failures now report "couldn't play after several attempts" instead of retrying silently forever (#103)
 - Automatic engine fallback on play: if an engine accepts a stream but never actually produces audio, Traydio now detects the stall within seconds, switches to the other engine and keeps playing, instead of leaving a silent player with no error
 - Per-station engine memory: Traydio remembers which engine each station actually plays on (and which one fails) and starts there next time, with a "Reset remembered engines" button in Settings
