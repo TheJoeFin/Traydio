@@ -23,6 +23,10 @@
   -->
   <ItemGroup>
     <Compile Include="..\Trdo\Services\Playback\RecoveryPolicy.cs" Link="Playback\RecoveryPolicy.cs" />
+    <Compile Include="..\Trdo\Services\Playback\PlaybackAttemptTracker.cs" Link="Playback\PlaybackAttemptTracker.cs" />
+    <Compile Include="..\Trdo\Services\Playback\WatchdogRecoveryDecision.cs" Link="Playback\WatchdogRecoveryDecision.cs" />
+    <Compile Include="..\Trdo\Services\Playback\PlaybackConfirmationPolicy.cs" Link="Playback\PlaybackConfirmationPolicy.cs" />
+    <Compile Include="..\Trdo\Services\Playback\SerialWorkQueue.cs" Link="Playback\SerialWorkQueue.cs" />
     <Compile Include="..\Trdo\Services\Playback\EngineHealthStore.cs" Link="Playback\EngineHealthStore.cs" />
     <Compile Include="..\Trdo\Services\Playback\PlaybackBackendKind.cs" Link="Playback\PlaybackBackendKind.cs" />
     <Compile Include="..\Trdo\Services\Playback\StreamDiagnostics.cs" Link="Playback\StreamDiagnostics.cs" />

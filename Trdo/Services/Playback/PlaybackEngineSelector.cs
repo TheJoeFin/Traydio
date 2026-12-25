@@ -12,6 +12,10 @@ public sealed partial class PlaybackEngineSelector : IDisposable
     private readonly EngineHealthStore _engineHealth;
     private IPlaybackBackend _activeBackend;
 
+    // Bumped by every backend prepare, so a prepare that finishes after a newer one has
+    // started can tell it has been superseded. See StandDownIfSuperseded.
+    private long _prepareGeneration;
+
     public PlaybackEngineSelector(
         NativePlaybackBackend nativeBackend,
         LibVlcPlaybackBackend? libVlcBackend,
@@ -211,10 +215,15 @@ public sealed partial class PlaybackEngineSelector : IDisposable
     /// bound on an engine that neither plays nor reports an error - the failure mode that
     /// leaves the user staring at a silent player with nothing in the UI to explain it.
     /// </summary>
+    /// <param name="hasFailed">
+    /// Polled alongside the open evidence: true once the backend has reported a failure, so
+    /// the wait ends at once rather than running out the timeout on an engine that has given up.
+    /// </param>
     public async Task<bool> WaitForBackendOpenAsync(
         PlaybackBackendKind backend,
         TimeSpan timeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<bool>? hasFailed = null)
     {
         if (_activeBackend.Kind != backend)
         {
@@ -231,14 +240,20 @@ public sealed partial class PlaybackEngineSelector : IDisposable
                 return true;
             }
 
+            if (hasFailed?.Invoke() == true)
+            {
+                LogService.Info("PlaybackEngineSelector", $"{backend} reported a failure while opening; not waiting out the timeout");
+                return false;
+            }
+
             await Task.Delay(250, cancellationToken);
         }
 
         return false;
     }
 
-    public Task<bool> WaitForNativeOpenAsync(CancellationToken cancellationToken, TimeSpan timeout) =>
-        WaitForBackendOpenAsync(PlaybackBackendKind.Native, timeout, cancellationToken);
+    public Task<bool> WaitForNativeOpenAsync(CancellationToken cancellationToken, TimeSpan timeout, Func<bool>? hasFailed = null) =>
+        WaitForBackendOpenAsync(PlaybackBackendKind.Native, timeout, cancellationToken, hasFailed);
 
     private bool HasOpenEvidence()
     {
@@ -257,11 +272,8 @@ public sealed partial class PlaybackEngineSelector : IDisposable
         }
     }
 
-    private async Task<PlaybackPrepareResult> PrepareNativeAsync(string streamUrl, CancellationToken cancellationToken)
-    {
-        SetActiveBackend(_nativeBackend);
-        return await _nativeBackend.PrepareAsync(streamUrl, cancellationToken);
-    }
+    private Task<PlaybackPrepareResult> PrepareNativeAsync(string streamUrl, CancellationToken cancellationToken) =>
+        PrepareWithBackendAsync(_nativeBackend, streamUrl, usedFallback: false, cancellationToken);
 
     private async Task<PlaybackPrepareResult> PrepareWithBackendAsync(
         IPlaybackBackend? backend,
@@ -274,14 +286,49 @@ public sealed partial class PlaybackEngineSelector : IDisposable
             return PlaybackPrepareResult.Failed(PlaybackBackendKind.Native, "LibVLC backend is not available");
         }
 
+        long generation = Interlocked.Increment(ref _prepareGeneration);
         SetActiveBackend(backend);
         PlaybackPrepareResult result = await backend.PrepareAsync(streamUrl, cancellationToken);
+        StandDownIfSuperseded(backend, generation, cancellationToken);
+
         if (result.Success && usedFallback)
         {
             return PlaybackPrepareResult.Succeeded(backend.Kind, usedFallback: true);
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Called when a backend prepare returns. If a newer prepare started while this one waited
+    /// on the network, or its attempt was cancelled, this one must not carry on.
+    /// <para>
+    /// The active backend is set before the await, so a slower prepare could finish after a
+    /// newer one had switched to the other engine. It then left its source on an engine nobody
+    /// was using: an orphaned connection that still counted against the station's client
+    /// limit. Its source is cleared here unless a newer prepare on the same engine owns it now.
+    /// </para>
+    /// </summary>
+    /// <exception cref="OperationCanceledException">The prepare was superseded or cancelled.</exception>
+    private void StandDownIfSuperseded(IPlaybackBackend backend, long generation, CancellationToken cancellationToken)
+    {
+        bool newerPrepare = generation != Interlocked.Read(ref _prepareGeneration);
+        bool stillActive = ReferenceEquals(_activeBackend, backend);
+        bool cancelled = cancellationToken.IsCancellationRequested;
+
+        if (!newerPrepare && stillActive && !cancelled)
+        {
+            return;
+        }
+
+        if (!stillActive || !newerPrepare)
+        {
+            backend.ClearSource();
+        }
+
+        LogService.Info("PlaybackEngineSelector",
+            $"{backend.Kind} prepare superseded (newerPrepare={newerPrepare}, stillActive={stillActive}, cancelled={cancelled}); standing down");
+        throw new OperationCanceledException("A newer playback attempt superseded this prepare.", cancellationToken);
     }
 
     private void SetActiveBackend(IPlaybackBackend backend)

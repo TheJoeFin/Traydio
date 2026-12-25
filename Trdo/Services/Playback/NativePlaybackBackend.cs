@@ -19,6 +19,9 @@ public sealed partial class NativePlaybackBackend : IPlaybackBackend
     private MediaPlaybackItem? _currentPlaybackItem;
     private string? _currentStreamUrl;
 
+    // Bumped by every prepare and every ClearSource; see PrepareAsync.
+    private long _prepareGeneration;
+
     public NativePlaybackBackend(MediaPlayer player, HttpClient httpClient)
     {
         _player = player;
@@ -127,8 +130,23 @@ public sealed partial class NativePlaybackBackend : IPlaybackBackend
         ClearSource();
         _currentStreamUrl = streamUrl;
 
+        // Taken after ClearSource, which bumps it too: anything that clears or re-prepares
+        // this backend while the probe below is in flight makes this prepare stale.
+        long prepare = Interlocked.Increment(ref _prepareGeneration);
+
         (MediaPlaybackItem? item, string? error) =
             await HlsStreamHelper.CreatePlaybackItemAsync(streamUrl, _httpClient, cancellationToken);
+
+        // Building the item waits on the network (a HEAD probe). If a pause, a station change
+        // or a newer prepare happened meanwhile, assigning this item would replace the newer
+        // source or reopen a connection nobody wants. Drop it instead.
+        if (prepare != Interlocked.Read(ref _prepareGeneration) || cancellationToken.IsCancellationRequested)
+        {
+            MediaPlaybackItemHelper.DisposePlayerSource(item);
+            LogService.Info("NativePlaybackBackend",
+                $"Prepare for {LogService.Redact(streamUrl)} superseded while building the item; dropped it");
+            throw new OperationCanceledException("A newer prepare or a cancellation superseded this one.", cancellationToken);
+        }
 
         if (item is null)
         {
@@ -170,6 +188,9 @@ public sealed partial class NativePlaybackBackend : IPlaybackBackend
 
     public void ClearSource()
     {
+        // Makes any prepare still waiting on the network stale, so it can't put its item back
+        // on the player after this.
+        Interlocked.Increment(ref _prepareGeneration);
         MediaPlaybackItemHelper.DisposePlayerSource(_player.Source);
         _player.Source = null;
         _currentPlaybackItem = null;
